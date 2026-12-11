@@ -249,11 +249,70 @@ fi
 # and be launched with proton-ayodance-fix as its runner.)
 
 
+# ------------------------------------------------- existing prefix sync --
+# A prefix created before the shim was installed keeps a stale stock
+# version.dll in syswow64/ that shadows the runner shim. Discover such
+# prefixes (Faugus library, default Faugus path, manual path, Lutris
+# YAMLs) and pass them to patch-proton.sh --prefix so it syncs them.
+# Missing/none is fine: brand-new prefixes inherit the DLLs at creation.
+find_prefixes() {
+    PREFIXES=()
+    add_prefix_candidate() {
+        local c="${1%/}"
+        [ -n "$c" ] && [ -d "$c/drive_c/windows/syswow64" ] || return 0
+        local existing
+        for existing in "${PREFIXES[@]}"; do
+            [ "$existing" = "$c" ] && return 0
+        done
+        PREFIXES+=("$c")
+    }
+    local fj pfx yml
+    for fj in "$HOME/.local/share/faugus-launcher/games.json" \
+              "$HOME/.config/faugus-launcher/games.json"; do
+        [ -f "$fj" ] || continue
+        while IFS= read -r pfx; do
+            add_prefix_candidate "$pfx"
+        done <<EOF
+$(python3 - "$fj" <<'PYEOF'
+import json, sys
+try:
+    data = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(0)
+games = data if isinstance(data, list) else data.get("games", [])
+for g in games:
+    t = str(g.get("title", "")).lower()
+    pp = str(g.get("path", "")).lower()
+    if "ayodance" in t or "audition" in t or "ayodance" in pp or "audition" in pp:
+        if g.get("prefix"):
+            print(g["prefix"])
+PYEOF
+)
+EOF
+    done
+    add_prefix_candidate "$HOME/Faugus/Ayodance"
+    add_prefix_candidate "$HOME/Faugus/ayodance"
+    add_prefix_candidate "$HOME/Games/ayodance-prefix"
+    for yml in "$HOME"/.local/share/lutris/games/*.yml; do
+        [ -f "$yml" ] || continue
+        grep -qiE "Audition\.exe|patcher\.exe" "$yml" || continue
+        pfx="$(grep -E '^[[:space:]]*prefix:' "$yml" | head -n1 \
+               | sed -E 's/^[[:space:]]*prefix:[[:space:]]*//; s/^"//; s/"$//' | tr -d '\r')"
+        add_prefix_candidate "$pfx"
+    done
+}
+find_prefixes
+
 if [ "$DRYRUN" = "1" ]; then
     echo
     echo "DRY RUN — would now:"
     echo "  1. patch runner $PROTON: ntdll fix + version.dll shim (in proton-ayodance-fix)"
-    echo "  2. point Faugus entry at proton-ayodance-fix + PROTON_USE_WINED3D=1 + WINEDLLOVERRIDES=version=n"
+    if [ "${#PREFIXES[@]}" -gt 0 ]; then
+        for pfx in "${PREFIXES[@]}"; do echo "  2. sync existing prefix: $pfx"; done
+    else
+        echo "  2. no existing prefixes found to sync (new prefixes inherit automatically)"
+    fi
+    echo "  3. point Faugus entry at proton-ayodance-fix + PROTON_USE_WINED3D=1 + WINEDLLOVERRIDES=version=n"
     echo "  (game folder is never touched)"
     echo "Nothing was changed."
     exit 0
@@ -261,7 +320,14 @@ fi
 
 # -------------------------------------------------------------------- patch
 say "Patching runner (ntdll fix + version.dll shim, signature-verified, backups kept)…"
-"$PATCH_SH" "$PROTON" --dll "$DLL" || die "patch refused for $PROTON (its ntdll differs from the verified build). Pick a different runner and re-run, or set PROTON_DIR=<other runner>." 4
+PREFIX_ARGS=()
+for pfx in "${PREFIXES[@]}"; do PREFIX_ARGS+=(--prefix "$pfx"); done
+"$PATCH_SH" "$PROTON" --dll "$DLL" "${PREFIX_ARGS[@]}" || die "patch refused for $PROTON (its ntdll differs from the verified build). Pick a different runner and re-run, or set PROTON_DIR=<other runner>." 4
+if [ "${#PREFIXES[@]}" -gt 0 ]; then
+    say "Synced shim into existing prefix(es): ${PREFIXES[*]}"
+else
+    say "No existing prefixes found to sync (new prefixes inherit the shim automatically; the runner version-file touch forces Proton to refresh older ones on next launch)."
+fi
 
 # Our verified runner "proton-ayodance-fix" is nothing but a patched
 # stock Wineland copy, so instead of shipping 1.7 GB we alias the name:

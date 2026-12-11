@@ -18,8 +18,10 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
 fi
 [ -f "$ROOT/build/version.dll" ] || { echo "error: build/version.dll missing" >&2; exit 1; }
 
-# Deploy into the Proton runner only (idempotent; game dir untouched).
-"$ROOT/scripts/patch-proton.sh" "$PROTON" --dll "$ROOT/build/version.dll"
+# Deploy into the Proton runner only (idempotent; game dir untouched),
+# and sync the shim into the existing prefix's syswow64 (a stale stock
+# copy there would shadow the runner shim).
+"$ROOT/scripts/patch-proton.sh" "$PROTON" --dll "$ROOT/build/version.dll" --prefix "$PREFIX"
 
 # Fresh wineserver for the prefix.
 WINEPREFIX="$PREFIX" "$PROTON/files/bin/wineserver" -k 2>/dev/null || true

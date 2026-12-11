@@ -138,7 +138,12 @@ file). Undo with `--restore`:
 `version.dll` backed up as `version.dll.bak`, copied to
 `version_orig.dll` for forwarding) and a default
 `WINEDLLOVERRIDES += version=n` injected into the runner's `proton`
-launch script. The game folder is never touched. (Upgrading from the
+launch script. Existing Wine prefixes discovered on this machine
+(Faugus library, default Faugus/Lutris paths) get the shim synced into
+their `syswow64/` too, so a stale stock `version.dll` there can never
+shadow it; the runner `version` file is also touched so Proton refreshes
+older prefixes on next launch. The game folder is never touched.
+(Upgrading from the
 old game-folder proxy release? Run
 `scripts/uninstall.sh --restore-game <ayodance-dir>` once to restore
 the genuine `TaskKeyHookWD.dll` and remove the renamed copy.)

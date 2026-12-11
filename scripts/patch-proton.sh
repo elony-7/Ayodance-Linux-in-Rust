@@ -34,18 +34,22 @@ Usage: scripts/patch-proton.sh <proton-dir> [--dll <path-to-version.dll>] [--res
 Patches a Proton runner for AyoDance (ntdll Themida fix + version.dll shim).
   <proton-dir>     runner directory (e.g. ~/.local/share/Steam/compatibilitytools.d/Proton-Wineland Latest)
   --dll PATH       built version.dll to install (default: repo build/version.dll)
+  --prefix PATH    existing Wine prefix to sync syswow64 DLLs into (repeatable;
+                   without it, Proton's timestamp refresh handles new prefixes,
+                   but pre-existing prefixes keep their stale syswow64 copy)
   --restore        revert ntdll.so, version.dll, and the proton script
   --ntdll-only     only apply the ntdll.so patch (patch-proton-ntdll.sh behaviour)
   -h, --help       this text
 EOF
 }
 
-PROTON=""; MODE="patch"; DLL_SRC=""; NTDLL_ONLY=0
+PROTON=""; MODE="patch"; DLL_SRC=""; NTDLL_ONLY=0; PREFIXES=()
 while [ $# -gt 0 ]; do
     case "$1" in
         --restore) MODE="--restore"; shift ;;
         --ntdll-only) NTDLL_ONLY=1; shift ;;
         --dll) DLL_SRC="${2:?--dll needs a path}"; shift 2 ;;
+        --prefix) PREFIXES+=("${2:?--prefix needs a path}"); shift 2 ;;
         -h|--help) usage; exit 0 ;;
         -*) echo "error: unknown option $1" >&2; usage >&2; exit 2 ;;
         *) [ -z "$PROTON" ] || { echo "error: unexpected argument $1" >&2; exit 2; }
@@ -160,6 +164,18 @@ if [ "$MODE" = "--restore" ]; then
         cp -p "$PROTON/proton.bak" "$PROTON/proton"
         echo "restored proton script from proton.bak"
     fi
+    for pfx in "${PREFIXES[@]}"; do
+        sw="$pfx/drive_c/windows/syswow64"
+        [ -d "$sw" ] || continue
+        if [ -f "$sw/version.dll.bak" ]; then
+            [ -L "$sw/version.dll" ] && rm -f "$sw/version.dll"
+            cp -fp "$sw/version.dll.bak" "$sw/version.dll"
+            echo "restored $sw/version.dll from backup"
+        fi
+        rm -f "$sw/version_orig.dll"
+        echo "cleaned prefix $pfx"
+    done
+    [ -f "$PROTON/version" ] && touch "$PROTON/version"
     exit 0
 fi
 
@@ -176,6 +192,30 @@ fi
 cp -fp "$W32/version.dll.bak" "$W32/version_orig.dll"
 cp -fp "$DLL_SRC" "$W32/version.dll"
 echo "installed version.dll shim (forwards to version_orig.dll): $W32/version.dll"
+
+# --- runner version bump: forces Proton to refresh existing prefixes ------
+if [ -f "$PROTON/version" ]; then
+    touch "$PROTON/version"
+    echo "touched runner version file (existing prefixes will refresh on next launch)"
+fi
+
+# --- existing-prefix sync: stale syswow64 copies shadow the runner shim -----
+for pfx in "${PREFIXES[@]}"; do
+    sw="$pfx/drive_c/windows/syswow64"
+    [ -d "$sw" ] || { echo "prefix $pfx: no syswow64 dir, skipping"; continue; }
+    if [ -f "$sw/version.dll" ] && [ ! -f "$sw/version.dll.bak" ] \
+       && ! cmp -s "$sw/version.dll" "$DLL_SRC" 2>/dev/null; then
+        cp -p "$sw/version.dll" "$sw/version.dll.bak"
+        echo "backup written: $sw/version.dll.bak"
+    fi
+    # syswow64 entries are often symlinks into another runner: unlink first
+    # so the copy lands in this prefix instead of writing through the link.
+    [ -L "$sw/version.dll" ] && rm -f "$sw/version.dll"
+    cp -fp "$DLL_SRC" "$sw/version.dll"
+    [ -L "$sw/version_orig.dll" ] && rm -f "$sw/version_orig.dll"
+    cp -fp "$W32/version.dll.bak" "$sw/version_orig.dll"
+    echo "synced prefix $pfx (syswow64/version.dll + version_orig.dll)"
+done
 
 # --- proton launch script: default WINEDLLOVERRIDES += version=n ----------
 PROTON_SCRIPT="$PROTON/proton"

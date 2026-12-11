@@ -34,7 +34,15 @@ if [ "${1:-}" = "--restore-game" ]; then
     exit 0
 fi
 
-PROTON="${1:?usage: uninstall.sh <proton-dir> | --restore-game <ayodance-dir>}"
-"$ROOT/scripts/patch-proton.sh" "$PROTON" --restore
+PROTON="${1:?usage: uninstall.sh <proton-dir> [--prefix <prefix> ...] | --restore-game <ayodance-dir>}"
+shift
+ARGS=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --prefix) ARGS+=(--prefix "${2:?--prefix needs a path}"); shift 2 ;;
+        *) echo "error: unknown argument $1" >&2; exit 2 ;;
+    esac
+done
+"$ROOT/scripts/patch-proton.sh" "$PROTON" --restore "${ARGS[@]}"
 echo "runner restored. (To also clean an old proxy install in the game folder:"
 echo "  scripts/uninstall.sh --restore-game <ayodance-dir>)"
