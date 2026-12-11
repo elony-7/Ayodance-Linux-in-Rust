@@ -3,7 +3,7 @@
 # still carries the old TaskKeyHookWD.dll proxy from a previous release.
 #
 #   Usage:
-#     scripts/uninstall.sh <path-to-proton-dir>          # restore runner (ntdll + version.dll + proton script)
+#     scripts/uninstall.sh <path-to-proton-dir>          # restore runner (ntdll + dwmapi.dll + proton script)
 #     scripts/uninstall.sh --restore-game <ayodance-dir> # restore genuine TaskKeyHookWD.dll, drop _real copy
 set -eu
 
@@ -44,5 +44,11 @@ while [ $# -gt 0 ]; do
     esac
 done
 "$ROOT/scripts/patch-proton.sh" "$PROTON" --restore "${ARGS[@]}"
+# If the target was the installer's shortcut symlink (proton-ayodance-fix),
+# remove it so the runner list is exactly as it was before install.
+if [ -L "$PROTON" ]; then
+    rm -f "$PROTON"
+    echo "removed runner shortcut: $PROTON"
+fi
 echo "runner restored. (To also clean an old proxy install in the game folder:"
 echo "  scripts/uninstall.sh --restore-game <ayodance-dir>)"

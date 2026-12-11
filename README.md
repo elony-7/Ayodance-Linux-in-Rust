@@ -182,6 +182,19 @@ one-time terminal steps above are only needed once per Proton runner.
 ./scripts/uninstall.sh --restore-game /path/to/AyoDance
 ```
 
+No checkout handy? Download the release tarball and run its uninstaller
+(create the extract dir first — `tar -C` requires it to exist):
+
+```bash
+mkdir -p /tmp/ayodance-rust-uninstall
+curl -fsSL https://github.com/elony-7/Ayodance-Linux-in-Rust/releases/download/v0.3.4/ayodance-linux-rust-0.3.4.tar.gz -o /tmp/ayodance-rust.tar.gz
+tar -xzf /tmp/ayodance-rust.tar.gz -C /tmp/ayodance-rust-uninstall
+/tmp/ayodance-rust-uninstall/ayodance-linux-rust-0.3.4/scripts/uninstall.sh ~/.local/share/Steam/compatibilitytools.d/proton-ayodance-fix --prefix ~/Faugus/Ayodance
+```
+
+(Adjust the tarball version to the latest release. The uninstaller also
+removes the `proton-ayodance-fix` shortcut symlink if present.)
+
 This restores the runner fully (`ntdll.so`, stock `dwmapi.dll`, original
 `proton` launch script; `dwmapi_orig.dll` removed), and with
 `--restore-game` puts back the genuine `TaskKeyHookWD.dll`.
