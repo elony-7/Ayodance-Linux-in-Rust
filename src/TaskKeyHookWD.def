@@ -1,0 +1,4 @@
+LIBRARY TaskKeyHookWD
+EXPORTS
+?Is_KBD_Disabled@@YAHXZ=Is_KBD_Disabled
+?T3_KBD_Disable@@YAHHH@Z=T3_KBD_Disable

@@ -1,0 +1,9 @@
+[target.i686-pc-windows-gnu]
+linker = "i686-w64-mingw32-gcc"
+rustflags = [
+    "-C", "force-frame-pointers=yes",
+    "-C", "link-arg=-nostartfiles",
+    "-C", "link-arg=-nodefaultlibs",
+    "-C", "link-arg=-Wl,--entry,DllMain",
+    "-C", "link-arg=-lkernel32",
+]

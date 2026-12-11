@@ -1,0 +1,5 @@
+[toolchain]
+channel = "nightly"
+components = ["rustfmt"]
+targets = ["i686-pc-windows-gnu"]
+profile = "minimal"

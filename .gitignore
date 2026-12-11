@@ -1,0 +1,36 @@
+# Rust build outputs
+/target/
+build/
+dist/
+*.o
+*.dll
+*.exe
+*.so
+*.bin
+*.log
+*.tar.gz
+*.zip
+
+# Runtime artifacts (game binaries / dumps must never enter git history)
+TaskKeyHookWD.before.dll
+TaskKeyHookWD_real.dll
+gametext.bin
+gamedata.bin
+xem.bin
+shim.log
+shot*.png
+clicker
+
+# Private reverse-engineering notes live outside this repo
+docs/REVERSE_ENGINEERING.md
+REVERSE_ENGINEERING.md
+
+# Editor / temp files
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+*.orig
+*.bak
+.DS_Store

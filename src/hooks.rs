@@ -1,0 +1,1180 @@
+//! Message/quit/exit hooks, message-box interceptors, loader trace hooks,
+//! window watcher, and dump helpers. Port of the corresponding C++ sections.
+
+use crate::ffi::*;
+use crate::log::*;
+use crate::util::*;
+use crate::veh::{log_audition_stack, log_game_frames, watch_cell};
+use core::ffi::c_void;
+
+#[inline(always)]
+pub fn return_address() -> u32 {
+    let v: u32;
+    unsafe {
+        core::arch::asm!("mov {0:e}, DWORD PTR [ebp+4]", out(reg) v);
+    }
+    v
+}
+
+#[repr(C)]
+pub struct MSG {
+    pub hwnd: HWND,
+    pub message: UINT,
+    pub wparam: usize,
+    pub lparam: isize,
+    pub time: DWORD,
+    pub pt_x: i32,
+    pub pt_y: i32,
+}
+
+type PfnGetMessage = Option<extern "system" fn(*mut MSG, HWND, UINT, UINT) -> i32>;
+type PfnPeekMessage =
+    Option<extern "system" fn(*mut MSG, HWND, UINT, UINT, UINT) -> BOOL>;
+type PfnDestroyWindow = Option<extern "system" fn(HWND) -> BOOL>;
+
+static mut G_REAL_GMA: PfnGetMessage = None;
+static mut G_REAL_GMW: PfnGetMessage = None;
+static mut G_REAL_PMA: PfnPeekMessage = None;
+static mut G_REAL_PMW: PfnPeekMessage = None;
+static mut G_REAL_DESTROY: PfnDestroyWindow = None;
+static mut G_PQ_ORIG: Option<extern "system" fn(i32)> = None;
+
+fn hx(v: u32) -> [u8; 8] {
+    let mut b = [0u8; 8];
+    let mut p = 0usize;
+    put_hex(&mut b, &mut p, v);
+    b
+}
+
+// ------------------------------------------------------------- box sites --
+pub fn dump_box_sites(caller: u32) {
+    unsafe {
+        if (0x00CC_2D60..=0x00CC_2DB5).contains(&caller) {
+            log_bytes("site1-code", 0x00CC_2D60, 0x60);
+            log_bytes("site1-taken", 0x00CC_2D9B, 0x40);
+            log_bytes("site1-head", 0x00CC_2C60, 0x100);
+            log_bytes("site1-caller", 0x00CC_2C00, 0x200);
+            install_crt_exit_hook();
+            install_post_quit_iat();
+            install_5940_stub();
+            crate::xign::install_fake_xign();
+            crate::net::install_connect_shim();
+            crate::net::install_net_log_shim();
+            crate::d3d::install_d3dx_unwrap();
+            crate::d3d::install_trace_hooks();
+            let slot = *(0x00D4_B458 as *const u32);
+            log_export_name("iat-d4b458", slot);
+            log_export_name("iat-d4b410", *(0x00D4_B410 as *const u32));
+            log_dword("g044", 0x03C5_E044);
+            log_dword("g054", 0x03C5_E054);
+            write_game_data_dump();
+            log_bytes("zcwave-cc2f90", 0x00CC_2F80, 0x200);
+            log_bytes("zcwave-wrapper", 0x00CC_2F10, 0x140);
+        }
+        if (0x00CC_3790..=0x00CC_37E0).contains(&caller) {
+            log_bytes("site2-code", 0x00CC_3790, 0x60);
+            log_bytes("site2-taken", 0x00CC_37BC, 0x40);
+            log_bytes("site2-head", 0x00CC_36A0, 0x100);
+        }
+    }
+}
+
+pub fn redirect_box_return(rsp: u32, caller: u32) {
+    unsafe {
+        if !env_flag(b"AYODANCE_REDIRECT\0") {
+            return;
+        }
+        let target = match caller {
+            0x00CC_2D8B => 0x00CC_2D9B,
+            0x00CC_37B4 => 0x00CC_37BC,
+            _ => 0,
+        };
+        if target == 0 {
+            return;
+        }
+        let retslot = rsp as *mut u32;
+        if *retslot != caller {
+            let mut line = [0u8; 192];
+            let mut p = 0usize;
+            put_str(&mut line, &mut p, "AYODANCE_SHIM  box retslot mismatch, skip: ");
+            put_hex(&mut line, &mut p, *retslot);
+            put_str(&mut line, &mut p, " != ");
+            put_hex(&mut line, &mut p, caller);
+            emit(&line, p);
+            return;
+        }
+        *retslot = target;
+        let mut line = [0u8; 192];
+        let mut p = 0usize;
+        put_str(&mut line, &mut p, "AYODANCE_SHIM  box return redirected ");
+        put_hex(&mut line, &mut p, caller);
+        put_str(&mut line, &mut p, " -> ");
+        put_hex(&mut line, &mut p, target);
+        emit(&line, p);
+    }
+}
+
+// ---------------------------------------------------------- window watch --
+static mut G_SEEN_WND: [usize; 64] = [0; 64];
+static mut G_SEEN_VIS: [i32; 64] = [0; 64];
+static mut G_SEEN_COUNT: usize = 0;
+
+type PfnPid = Option<extern "system" fn(HWND, *mut DWORD) -> DWORD>;
+type PfnClassName = Option<extern "system" fn(HWND, LPSTR, i32) -> i32>;
+type PfnWindowText = Option<extern "system" fn(HWND, LPSTR, i32) -> i32>;
+type PfnIsVisible = Option<extern "system" fn(HWND) -> BOOL>;
+type PfnEnumWindows = Option<extern "system" fn(usize, isize) -> BOOL>;
+
+static mut P_PID: PfnPid = None;
+static mut P_CLS: PfnClassName = None;
+static mut P_TITLE: PfnWindowText = None;
+static mut P_VIS: PfnIsVisible = None;
+
+extern "system" fn probe_window(hwnd: HWND, _lp: isize) -> BOOL {
+    unsafe {
+        static mut INITED: bool = false;
+        if !INITED {
+            let u = GetModuleHandleA(b"user32.dll\0".as_ptr());
+            let gp = |n: &[u8]| GetProcAddress(u, n.as_ptr());
+            let a = gp(b"GetWindowThreadProcessId\0");
+            let b = gp(b"GetClassNameA\0");
+            let c = gp(b"GetWindowTextA\0");
+            let d = gp(b"IsWindowVisible\0");
+            if a.is_null() || b.is_null() || c.is_null() || d.is_null() {
+                return FALSE;
+            }
+            P_PID = Some(core::mem::transmute(a));
+            P_CLS = Some(core::mem::transmute(b));
+            P_TITLE = Some(core::mem::transmute(c));
+            P_VIS = Some(core::mem::transmute(d));
+            INITED = true;
+        }
+        let (p_pid, p_cls, p_title, p_vis) = (P_PID.unwrap(), P_CLS.unwrap(), P_TITLE.unwrap(), P_VIS.unwrap());
+        let mut pid: DWORD = 0;
+        p_pid(hwnd, &mut pid);
+        if pid != GetCurrentProcessId() {
+            return TRUE;
+        }
+        let vis = p_vis(hwnd);
+        let mut i = 0usize;
+        while i < G_SEEN_COUNT {
+            if G_SEEN_WND[i] == hwnd as usize && G_SEEN_VIS[i] == vis {
+                return TRUE;
+            }
+            i += 1;
+        }
+        if i < G_SEEN_COUNT {
+            G_SEEN_VIS[i] = vis;
+        } else {
+            if G_SEEN_COUNT >= 64 {
+                return TRUE;
+            }
+            G_SEEN_WND[G_SEEN_COUNT] = hwnd as usize;
+            G_SEEN_VIS[G_SEEN_COUNT] = vis;
+            G_SEEN_COUNT += 1;
+        }
+        let mut cls = [0u8; 64];
+        let mut title = [0u8; 128];
+        p_cls(hwnd, cls.as_mut_ptr(), cls.len() as i32);
+        p_title(hwnd, title.as_mut_ptr(), title.len() as i32);
+        let mut line = [0u8; 320];
+        let mut p = 0usize;
+        put_str(&mut line, &mut p, "AYODANCE_SHIM  window ");
+        put_hex(&mut line, &mut p, hwnd as u32);
+        put_str(&mut line, &mut p, if vis != FALSE { " visible class=" } else { " hidden class=" });
+        if cls[0] != 0 {
+            let mut k = 0;
+            while cls[k] != 0 {
+                put_byte(&mut line, &mut p, cls[k]);
+                k += 1;
+            }
+        }
+        put_str(&mut line, &mut p, " title=");
+        if title[0] != 0 {
+            let mut k = 0;
+            while title[k] != 0 {
+                put_byte(&mut line, &mut p, title[k]);
+                k += 1;
+            }
+        }
+        emit(&line, p);
+        TRUE
+    }
+}
+
+extern "system" fn window_watch(_lp: LPVOID) -> DWORD {
+    unsafe {
+        let f = GetProcAddress(
+            GetModuleHandleA(b"user32.dll\0".as_ptr()),
+            b"EnumWindows\0".as_ptr(),
+        );
+        if f.is_null() {
+            return 0;
+        }
+        let p_enum: PfnEnumWindows = Some(core::mem::transmute(f));
+        Sleep(400);
+        let mut tick: u32 = 0;
+        loop {
+            p_enum.unwrap()(probe_window as usize, 0);
+            tick = tick.wrapping_add(1);
+            if tick % 3 == 0 {
+                let mut line = [0u8; 96];
+                let mut p = 0usize;
+                put_str(&mut line, &mut p, "AYODANCE_SHIM  alive tick=");
+                put_hex(&mut line, &mut p, tick);
+                put_str(&mut line, &mut p, " windows-seen=");
+                put_hex(&mut line, &mut p, G_SEEN_COUNT as u32);
+                emit(&line, p);
+            }
+            Sleep(2000);
+        }
+    }
+}
+
+pub fn start_window_watch() {
+    static mut STARTED: bool = false;
+    unsafe {
+        if !STARTED {
+            STARTED = true;
+            CreateThread(
+                core::ptr::null(),
+                0,
+                Some(window_watch),
+                core::ptr::null_mut(),
+                0,
+                core::ptr::null_mut(),
+            );
+        }
+    }
+}
+
+// -------------------------------------------------------------- quit path --
+extern "system" fn hook_post_quit(code: i32) {
+    let caller = return_address();
+    let mut line = [0u8; 160];
+    let mut p = 0usize;
+    put_str(&mut line, &mut p, "AYODANCE_SHIM  PostQuit-or-whatever(");
+    put_hex(&mut line, &mut p, code as u32);
+    put_str(&mut line, &mut p, ") caller=");
+    put_hex(&mut line, &mut p, caller);
+    if env_flag(b"AYODANCE_NOQUIT\0") {
+        put_str(&mut line, &mut p, " SWALLOWED");
+        emit(&line, p);
+        return;
+    }
+    put_str(&mut line, &mut p, " forwarding");
+    emit(&line, p);
+    unsafe {
+        if let Some(f) = G_PQ_ORIG {
+            f(code);
+        }
+    }
+}
+
+pub fn install_post_quit_iat() {
+    static mut DONE: bool = false;
+    unsafe {
+        if DONE {
+            return;
+        }
+        DONE = true;
+        let cell = 0x00D4_B410 as *mut u32;
+        if IsBadReadPtr(cell as *const c_void, 4) != FALSE {
+            return;
+        }
+        let old = *cell;
+        log_ptr_module("iat-d4b410", old);
+        if old == 0 {
+            return;
+        }
+        let mut md: HMODULE = core::ptr::null_mut();
+        if GetModuleHandleExA(4, old as *const u8, &mut md) == FALSE || md.is_null() {
+            return;
+        }
+        let mut path = [0u8; 260];
+        if GetModuleFileNameA(md, path.as_mut_ptr(), path.len() as DWORD) == 0 {
+            return;
+        }
+        let mut is_user32 = false;
+        for i in 0..path.len().saturating_sub(3) {
+            if &path[i..i + 4] == b"user" {
+                is_user32 = true;
+            }
+        }
+        if !is_user32 {
+            log_str("AYODANCE_SHIM  iat-d4b410 is not user32, left alone\n");
+            return;
+        }
+        G_PQ_ORIG = Some(core::mem::transmute(old as *const c_void));
+        let mut prot: DWORD = 0;
+        VirtualProtect(cell as *mut c_void, 4, PAGE_READWRITE, &mut prot);
+        *cell = hook_post_quit as usize as u32;
+        VirtualProtect(cell as *mut c_void, 4, PAGE_READONLY, &mut prot);
+        let mut line = [0u8; 192];
+        let mut p = 0usize;
+        put_str(&mut line, &mut p, "AYODANCE_SHIM  iat-d4b410 hooked, orig=");
+        put_hex(&mut line, &mut p, old);
+        emit(&line, p);
+    }
+}
+
+// --------------------------------------------------------------- CRT exit --
+#[export_name = "g_exit_rsp"]
+pub static mut G_EXIT_RSP: u32 = 0;
+#[export_name = "g_exit_back"]
+pub static mut G_EXIT_BACK: u32 = 0;
+#[export_name = "g_exit_ebp"]
+pub static mut G_EXIT_EBP: u32 = 0;
+
+core::arch::global_asm!(
+    ".text",
+    ".globl _CrtExitThunk",
+    "_CrtExitThunk:",
+    "    movl %esp, _g_exit_rsp",
+    "    movl %ebp, _g_exit_ebp",
+    "    call _ExitLogC",
+    "    movl %edi, %edi",
+    "    pushl %ebp",
+    "    movl %esp, %ebp",
+    "    movl _g_exit_back, %eax",
+    "    jmp *%eax",
+    options(att_syntax),
+);
+
+extern "C" {
+    fn CrtExitThunk();
+}
+
+#[no_mangle]
+pub extern "cdecl" fn ExitLogC() {
+    unsafe {
+        let sp = G_EXIT_RSP;
+        let mut line = [0u8; 256];
+        let mut p = 0usize;
+        put_str(&mut line, &mut p, "AYODANCE_SHIM  crt-exit code=");
+        put_hex(&mut line, &mut p, *(sp.wrapping_add(4) as *const u32));
+        put_str(&mut line, &mut p, " flag=");
+        put_hex(&mut line, &mut p, *(sp.wrapping_add(8) as *const u32));
+        put_str(&mut line, &mut p, " caller=");
+        put_hex(&mut line, &mut p, *(sp as *const u32));
+        emit(&line, p);
+        log_audition_stack("crt-exit-stack");
+        let mut ebp = G_EXIT_EBP;
+        let mut prev = 0u32;
+        for i in 0..12u32 {
+            if ebp == 0 || IsBadReadPtr(ebp as *const c_void, 8) != FALSE {
+                break;
+            }
+            let ret = *((ebp + 4) as *const u32);
+            let next = *(ebp as *const u32);
+            let mut cl = [0u8; 192];
+            let mut q = 0usize;
+            put_str(&mut cl, &mut q, "AYODANCE_SHIM  crt-exit-chain[");
+            put_hex(&mut cl, &mut q, i);
+            put_str(&mut cl, &mut q, "] ebp=");
+            put_hex(&mut cl, &mut q, ebp);
+            put_str(&mut cl, &mut q, " ret=");
+            put_hex(&mut cl, &mut q, ret);
+            emit(&cl, q);
+            if i < 2 && ret > 0x40 {
+                let mut tag = [0u8; 32];
+                let mut t = 0usize;
+                put_str(&mut tag, &mut t, "crt-caller");
+                put_hex(&mut tag, &mut t, i);
+                let tagstr = core::str::from_utf8(&tag[..t]).unwrap_or("crt-caller");
+                log_bytes(tagstr, ret.wrapping_sub(0x30), 0x90);
+            }
+            if next <= ebp || next == prev {
+                break;
+            }
+            prev = ebp;
+            ebp = next;
+        }
+        log_dword("g64-at-crt-exit", 0x03C4_EC64);
+        log_bytes("crt-wrapper-head", 0x00CD_F480, 0x200);
+        log_bytes("exit-cand1", 0x00CE_A900, 0x200);
+        log_bytes("exit-cand2", 0x00CE_FD80, 0x200);
+    }
+}
+
+pub fn install_crt_exit_hook() {
+    static mut DONE: bool = false;
+    unsafe {
+        if DONE {
+            return;
+        }
+        DONE = true;
+        let mut exe = GetModuleHandleA(core::ptr::null());
+        if exe.is_null() {
+            exe = GetModuleHandleA(b"Audition.exe\0".as_ptr());
+        }
+        if exe.is_null() {
+            log_str("AYODANCE_SHIM  exe handle missing, crt-exit hook skipped\n");
+            return;
+        }
+        let target = exe as u32 + (0x00CD_F61D - 0x0040_0000);
+        let code = target as *mut u8;
+        let mut line = [0u8; 192];
+        let mut p = 0usize;
+        put_str(&mut line, &mut p, "AYODANCE_SHIM  crt-exit site target=");
+        put_hex(&mut line, &mut p, target);
+        put_str(&mut line, &mut p, " bytes=");
+        if IsBadReadPtr(code as *const c_void, 5) == FALSE {
+            for i in 0..5 {
+                let b = *code.add(i);
+                put_byte(&mut line, &mut p, b"0123456789ABCDEF"[(b >> 4) as usize]);
+                put_byte(&mut line, &mut p, b"0123456789ABCDEF"[(b & 0xF) as usize]);
+            }
+        } else {
+            put_str(&mut line, &mut p, "unreadable");
+        }
+        emit(&line, p);
+        if IsBadReadPtr(code as *const c_void, 5) != FALSE {
+            return;
+        }
+        if !(code.read() == 0x8B
+            && code.add(1).read() == 0xFF
+            && code.add(2).read() == 0x55
+            && code.add(3).read() == 0x8B
+            && code.add(4).read() == 0xEC)
+        {
+            log_str("AYODANCE_SHIM  crt-exit prologue mismatch, hook skipped\n");
+            return;
+        }
+        G_EXIT_BACK = target + 5;
+        let mut old: DWORD = 0;
+        VirtualProtect(code as *mut c_void, 16, PAGE_EXECUTE_READWRITE, &mut old);
+        let rel = (CrtExitThunk as usize).wrapping_sub(target as usize + 5) as u32;
+        *code = 0xE9;
+        *code.add(1) = rel as u8;
+        *code.add(2) = (rel >> 8) as u8;
+        *code.add(3) = (rel >> 16) as u8;
+        *code.add(4) = (rel >> 24) as u8;
+        VirtualProtect(code as *mut c_void, 16, old, &mut old);
+        FlushInstructionCache(GetCurrentProcess(), code as *const c_void, 16);
+        log_str("AYODANCE_SHIM  crt-exit hook installed\n");
+    }
+}
+
+extern "system" fn hook_post_quit_export(code: i32) {
+    let caller = return_address();
+    let mut line = [0u8; 160];
+    let mut p = 0usize;
+    put_str(&mut line, &mut p, "AYODANCE_SHIM  PostQuitMessage(");
+    put_hex(&mut line, &mut p, code as u32);
+    put_str(&mut line, &mut p, ") caller=");
+    put_hex(&mut line, &mut p, caller);
+    put_str(&mut line, &mut p, " SWALLOWED");
+    emit(&line, p);
+}
+
+extern "system" fn hook_destroy_window(hwnd: HWND) -> BOOL {
+    let caller = return_address();
+    let mut md: HMODULE = core::ptr::null_mut();
+    let from_wined3d = unsafe {
+        GetModuleHandleExA(4, caller as *const u8, &mut md) != FALSE
+            && md == GetModuleHandleA(b"wined3d.dll\0".as_ptr())
+    };
+    let mut line = [0u8; 192];
+    let mut p = 0usize;
+    put_str(&mut line, &mut p, "AYODANCE_SHIM  DestroyWindow(");
+    put_hex(&mut line, &mut p, hwnd as u32);
+    put_str(&mut line, &mut p, ") caller=");
+    put_hex(&mut line, &mut p, caller);
+    unsafe {
+        if !from_wined3d {
+            if let Some(f) = G_REAL_DESTROY {
+                put_str(&mut line, &mut p, " FORWARDED");
+                emit(&line, p);
+                let r = f(hwnd);
+                let mut l2 = [0u8; 128];
+                let mut q = 0usize;
+                put_str(&mut l2, &mut q, "AYODANCE_SHIM  DestroyWindow forwarded returned ");
+                put_hex(&mut l2, &mut q, r as u32);
+                emit(&l2, q);
+                return r;
+            }
+        }
+    }
+    put_str(&mut line, &mut p, " SWALLOWED (wined3d fake window)");
+    emit(&line, p);
+    TRUE
+}
+
+/// Fixed 5-byte hotpatch trampoline (mov edi,edi; push ebp; mov ebp,esp).
+pub fn make_trampoline(target: *const c_void) -> *mut c_void {
+    unsafe {
+        if target.is_null() || IsBadReadPtr(target, 5) != FALSE {
+            return core::ptr::null_mut();
+        }
+        let code = target as *const u8;
+        if !(code.read() == 0x8B
+            && code.add(1).read() == 0xFF
+            && code.add(2).read() == 0x55
+            && code.add(3).read() == 0x8B
+            && code.add(4).read() == 0xEC)
+        {
+            return core::ptr::null_mut();
+        }
+        let tr = VirtualAlloc(
+            core::ptr::null_mut(),
+            16,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_EXECUTE_READWRITE,
+        ) as *mut u8;
+        if tr.is_null() {
+            return core::ptr::null_mut();
+        }
+        for i in 0..5 {
+            *tr.add(i) = *code.add(i);
+        }
+        let rel = (target as usize + 5).wrapping_sub(tr as usize + 10) as u32;
+        *tr.add(5) = 0xE9;
+        *tr.add(6) = rel as u8;
+        *tr.add(7) = (rel >> 8) as u8;
+        *tr.add(8) = (rel >> 16) as u8;
+        *tr.add(9) = (rel >> 24) as u8;
+        let mut old: DWORD = 0;
+        VirtualProtect(tr as *mut c_void, 16, PAGE_EXECUTE_READ, &mut old);
+        FlushInstructionCache(GetCurrentProcess(), tr as *const c_void, 16);
+        tr as *mut c_void
+    }
+}
+
+fn log_msg_event(what: &str, id: u32, hwnd: u32, wparam: u32) {
+    let caller = return_address();
+    let mut line = [0u8; 192];
+    let mut p = 0usize;
+    put_str(&mut line, &mut p, "AYODANCE_SHIM  ");
+    put_str(&mut line, &mut p, what);
+    put_str(&mut line, &mut p, " msg=");
+    put_hex(&mut line, &mut p, id);
+    put_str(&mut line, &mut p, " hwnd=");
+    put_hex(&mut line, &mut p, hwnd);
+    put_str(&mut line, &mut p, " wParam=");
+    put_hex(&mut line, &mut p, wparam);
+    put_str(&mut line, &mut p, " caller=");
+    put_hex(&mut line, &mut p, caller);
+    emit(&line, p);
+}
+
+extern "system" fn hook_get_message_a(m: *mut MSG, h: HWND, f1: UINT, f2: UINT) -> i32 {
+    unsafe {
+        let r = G_REAL_GMA.unwrap()(m, h, f1, f2);
+        if r <= 0 {
+            log_msg_event("GetMessageA-quit", 0x12, 0, r as u32);
+        }
+        r
+    }
+}
+extern "system" fn hook_get_message_w(m: *mut MSG, h: HWND, f1: UINT, f2: UINT) -> i32 {
+    unsafe {
+        let r = G_REAL_GMW.unwrap()(m, h, f1, f2);
+        if r <= 0 {
+            log_msg_event("GetMessageW-quit", 0x12, 0, r as u32);
+        }
+        r
+    }
+}
+extern "system" fn hook_peek_message_a(
+    m: *mut MSG,
+    h: HWND,
+    f1: UINT,
+    f2: UINT,
+    flags: UINT,
+) -> BOOL {
+    unsafe {
+        let r = G_REAL_PMA.unwrap()(m, h, f1, f2, flags);
+        if r != FALSE && !m.is_null() {
+            let msg = (*m).message;
+            if msg == 0x12 || msg == 0x10 || msg == 0x2 {
+                log_msg_event("PeekMessageA", msg, (*m).hwnd as u32, (*m).wparam as u32);
+            }
+        }
+        r
+    }
+}
+extern "system" fn hook_peek_message_w(
+    m: *mut MSG,
+    h: HWND,
+    f1: UINT,
+    f2: UINT,
+    flags: UINT,
+) -> BOOL {
+    unsafe {
+        let r = G_REAL_PMW.unwrap()(m, h, f1, f2, flags);
+        if r != FALSE && !m.is_null() {
+            let msg = (*m).message;
+            if msg == 0x12 || msg == 0x10 || msg == 0x2 {
+                log_msg_event("PeekMessageW", msg, (*m).hwnd as u32, (*m).wparam as u32);
+            }
+        }
+        r
+    }
+}
+
+fn install_msg_hooks(u: HMODULE) {
+    unsafe {
+        let t = GetProcAddress(u, b"GetMessageA\0".as_ptr());
+        let tr = make_trampoline(t);
+        if !tr.is_null() {
+            G_REAL_GMA = Some(core::mem::transmute(tr));
+            patch_export(u, b"GetMessageA\0", hook_get_message_a as usize as *const c_void);
+        }
+        let t = GetProcAddress(u, b"GetMessageW\0".as_ptr());
+        let tr = make_trampoline(t);
+        if !tr.is_null() {
+            G_REAL_GMW = Some(core::mem::transmute(tr));
+            patch_export(u, b"GetMessageW\0", hook_get_message_w as usize as *const c_void);
+        }
+        let t = GetProcAddress(u, b"PeekMessageA\0".as_ptr());
+        let tr = make_trampoline(t);
+        if !tr.is_null() {
+            G_REAL_PMA = Some(core::mem::transmute(tr));
+            patch_export(u, b"PeekMessageA\0", hook_peek_message_a as usize as *const c_void);
+        }
+        let t = GetProcAddress(u, b"PeekMessageW\0".as_ptr());
+        let tr = make_trampoline(t);
+        if !tr.is_null() {
+            G_REAL_PMW = Some(core::mem::transmute(tr));
+            patch_export(u, b"PeekMessageW\0", hook_peek_message_w as usize as *const c_void);
+        }
+    }
+}
+
+pub fn write_range_dump(path: &[u8], lo: u32, hi: u32) {
+    unsafe {
+        let f = CreateFileA(
+            path.as_ptr(),
+            GENERIC_WRITE,
+            0x1,
+            core::ptr::null(),
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            core::ptr::null_mut(),
+        );
+        if f.is_null() || f == INVALID_HANDLE_VALUE {
+            log_str("AYODANCE_SHIM  range dump open failed\n");
+            return;
+        }
+        const CHUNK: u32 = 0x10000;
+        let zero = VirtualAlloc(
+            core::ptr::null_mut(),
+            CHUNK as usize,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_READWRITE,
+        ) as *mut u8;
+        let mut written: DWORD = 0;
+        let mut addr = lo;
+        while addr < hi {
+            let src = if IsBadReadPtr(addr as *const c_void, CHUNK as usize) != FALSE {
+                zero as *const c_void
+            } else {
+                addr as *const c_void
+            };
+            WriteFile(f, src, CHUNK, &mut written, core::ptr::null_mut());
+            addr = addr.wrapping_add(CHUNK);
+        }
+        CloseHandle(f);
+        log_str("AYODANCE_SHIM  range dump written\n");
+    }
+}
+
+pub fn write_game_data_dump() {
+    static mut DONE: bool = false;
+    unsafe {
+        if DONE {
+            return;
+        }
+        DONE = true;
+        write_range_dump(
+            b"Z:\\tmp\\opencode\\ayodance-shim\\gamedata.bin\0",
+            0x00D4_B000,
+            0x011A_7000,
+        );
+        write_range_dump(
+            b"Z:\\tmp\\opencode\\ayodance-shim\\gametext.bin\0",
+            0x0040_0000,
+            0x00D4_B000,
+        );
+    }
+}
+
+pub fn install_quit_hooks() {
+    unsafe {
+        let u = GetModuleHandleA(b"user32.dll\0".as_ptr());
+        if u.is_null() {
+            return;
+        }
+        patch_export(u, b"PostQuitMessage\0", hook_post_quit_export as usize as *const c_void);
+        let t = GetProcAddress(u, b"DestroyWindow\0".as_ptr());
+        let tr = make_trampoline_var(t);
+        if !tr.is_null() {
+            G_REAL_DESTROY = Some(core::mem::transmute(tr));
+        }
+        patch_export(u, b"DestroyWindow\0", hook_destroy_window as usize as *const c_void);
+        install_msg_hooks(u);
+    }
+}
+
+pub fn log_export_name(tag: &str, addr: u32) {
+    unsafe {
+        let mut line = [0u8; 384];
+        let mut p = 0usize;
+        put_str(&mut line, &mut p, "AYODANCE_SHIM  ");
+        put_str(&mut line, &mut p, tag);
+        put_str(&mut line, &mut p, " addr=");
+        put_hex(&mut line, &mut p, addr);
+        put_str(&mut line, &mut p, " export=");
+        let mut md: HMODULE = core::ptr::null_mut();
+        let mut done = false;
+        if addr == 0
+            || GetModuleHandleExA(4, addr as *const u8, &mut md) == FALSE
+            || md.is_null()
+        {
+            put_str(&mut line, &mut p, "none");
+            done = true;
+        }
+        if !done {
+            let base = md as *const u8;
+            if IsBadReadPtr(base as *const c_void, 64) != FALSE || *(base as *const u16) != 0x5A4D {
+                put_str(&mut line, &mut p, "bad-dos");
+                done = true;
+            } else {
+                let e_lfanew = *(base.add(0x3C) as *const i32);
+                let nt = base.add(e_lfanew as usize);
+                if e_lfanew <= 0
+                    || IsBadReadPtr(nt as *const c_void, 24 + 96) != FALSE
+                    || *(nt as *const u32) != 0x4550
+                {
+                    put_str(&mut line, &mut p, "bad-nt");
+                    done = true;
+                } else if *(nt.add(24 + 96) as *const u32) == 0 {
+                    put_str(&mut line, &mut p, "no-exports");
+                    done = true;
+                } else {
+                    let opt = nt.add(24);
+                    let exp_rva = *(opt.add(96) as *const u32);
+                    let exp = base.add(exp_rva as usize);
+                    if IsBadReadPtr(exp as *const c_void, 40) != FALSE {
+                        put_str(&mut line, &mut p, "bad-exp");
+                    } else {
+                        let num_names = *(exp.add(24) as *const u32);
+                        let addr_names = *(exp.add(32) as *const u32) as usize;
+                        let addr_ords = *(exp.add(36) as *const u32) as usize;
+                        let addr_funcs = *(exp.add(28) as *const u32) as usize;
+                        let names = base.add(addr_names) as *const u32;
+                        let ords = base.add(addr_ords) as *const u16;
+                        let funcs = base.add(addr_funcs) as *const u32;
+                        let target_rva = addr - md as u32;
+                        let mut found = false;
+                        for i in 0..num_names as usize {
+                            if IsBadReadPtr(ords.add(i) as *const c_void, 2) != FALSE
+                                || IsBadReadPtr(names.add(i) as *const c_void, 4) != FALSE
+                            {
+                                break;
+                            }
+                            if *funcs.add(*ords.add(i) as usize) == target_rva {
+                                let nm = base.add(*names.add(i) as usize);
+                                if IsBadReadPtr(nm as *const c_void, 2) == FALSE {
+                                    let mut k = 0usize;
+                                    while *nm.add(k) != 0 && p < line.len() - 4 {
+                                        put_byte(&mut line, &mut p, *nm.add(k));
+                                        k += 1;
+                                    }
+                                }
+                                found = true;
+                                break;
+                            }
+                        }
+                        if !found {
+                            put_str(&mut line, &mut p, "<unnamed>");
+                        }
+                    }
+                }
+            }
+        }
+        emit(&line, p);
+    }
+}
+
+pub fn install_5940_stub() {
+    static mut DONE: bool = false;
+    unsafe {
+        if DONE {
+            return;
+        }
+        if !env_flag(b"AYODANCE_STUB5940\0") {
+            return;
+        }
+        let mut exe = GetModuleHandleA(core::ptr::null());
+        if exe.is_null() {
+            exe = GetModuleHandleA(b"Audition.exe\0".as_ptr());
+        }
+        if exe.is_null() {
+            return;
+        }
+        let target = exe as u32 + (0x009C_5940 - 0x0040_0000);
+        let code = target as *mut u8;
+        if IsBadReadPtr(code as *const c_void, 6) != FALSE {
+            return;
+        }
+        if code.read() != 0xFF || code.add(1).read() != 0x15 {
+            return;
+        }
+        DONE = true;
+        let mut old: DWORD = 0;
+        VirtualProtect(code as *mut c_void, 16, PAGE_EXECUTE_READWRITE, &mut old);
+        *code = 0x33;
+        *code.add(1) = 0xC0;
+        *code.add(2) = 0xC3;
+        VirtualProtect(code as *mut c_void, 16, old, &mut old);
+        FlushInstructionCache(GetCurrentProcess(), code as *const c_void, 16);
+        log_str("AYODANCE_SHIM  5940 stubbed to return 0\n");
+    }
+}
+
+// ------------------------------------------------------- loader trace hooks --
+type PfnLoadA = Option<extern "system" fn(LPCSTR) -> HMODULE>;
+type PfnLoadW = Option<extern "system" fn(LPCWSTR) -> HMODULE>;
+type PfnGpa = Option<extern "system" fn(HMODULE, LPCSTR) -> FARPROC>;
+
+static mut G_REAL_LOADA: PfnLoadA = None;
+static mut G_REAL_LOADW: PfnLoadW = None;
+static mut G_REAL_GPA: PfnGpa = None;
+static mut G_GPA_LOGGED: u32 = 0;
+
+pub fn in_client_image(addr: u32) -> bool {
+    (0x0040_0000..0x0440_0000).contains(&addr)
+}
+
+extern "system" fn hook_load_library_a(path: LPCSTR) -> HMODULE {
+    unsafe {
+        let r = G_REAL_LOADA.unwrap()(path);
+        let caller = return_address();
+        if !path.is_null() && in_client_image(caller) && IsBadReadPtr(path as *const c_void, 1) == FALSE {
+            let mut line = [0u8; 256];
+            let mut p = 0usize;
+            put_str(&mut line, &mut p, "AYODANCE_SHIM  LoadLibraryA ");
+            let mut k = 0usize;
+            loop {
+                let c = *path.add(k);
+                if c == 0 || p >= 180 {
+                    break;
+                }
+                put_byte(&mut line, &mut p, c);
+                k += 1;
+            }
+            put_str(&mut line, &mut p, " -> ");
+            put_hex(&mut line, &mut p, r as u32);
+            put_str(&mut line, &mut p, " caller=");
+            put_hex(&mut line, &mut p, caller);
+            emit(&line, p);
+        }
+        r
+    }
+}
+
+extern "system" fn hook_load_library_w(path: LPCWSTR) -> HMODULE {
+    unsafe {
+        let r = G_REAL_LOADW.unwrap()(path);
+        let caller = return_address();
+        if !path.is_null() && in_client_image(caller) && IsBadReadPtr(path as *const c_void, 2) == FALSE {
+            let mut line = [0u8; 256];
+            let mut p = 0usize;
+            put_str(&mut line, &mut p, "AYODANCE_SHIM  LoadLibraryW ");
+            let mut k = 0usize;
+            loop {
+                let c = *path.add(k);
+                if c == 0 || p >= 180 {
+                    break;
+                }
+                put_byte(&mut line, &mut p, c as u8);
+                k += 1;
+            }
+            put_str(&mut line, &mut p, " -> ");
+            put_hex(&mut line, &mut p, r as u32);
+            put_str(&mut line, &mut p, " caller=");
+            put_hex(&mut line, &mut p, caller);
+            emit(&line, p);
+        }
+        r
+    }
+}
+
+extern "system" fn hook_get_proc_address(md: HMODULE, name: LPCSTR) -> FARPROC {
+    unsafe {
+        let r = G_REAL_GPA.unwrap()(md, name);
+        let caller = return_address();
+        if in_client_image(caller) && G_GPA_LOGGED < 300 {
+            G_GPA_LOGGED += 1;
+            let mut line = [0u8; 256];
+            let mut p = 0usize;
+            put_str(&mut line, &mut p, "AYODANCE_SHIM  GetProcAddress mod=");
+            put_hex(&mut line, &mut p, md as u32);
+            put_str(&mut line, &mut p, " name=");
+            if name.is_null() {
+                put_str(&mut line, &mut p, "null");
+            } else if (name as u32) < 0x10000 {
+                put_str(&mut line, &mut p, "ordinal_");
+                put_hex(&mut line, &mut p, name as u32);
+            } else if IsBadReadPtr(name as *const c_void, 1) == FALSE {
+                let mut k = 0usize;
+                loop {
+                    let c = *name.add(k);
+                    if c == 0 || p >= 200 {
+                        break;
+                    }
+                    put_byte(&mut line, &mut p, c);
+                    k += 1;
+                }
+            } else {
+                put_str(&mut line, &mut p, "badptr");
+            }
+            put_str(&mut line, &mut p, " -> ");
+            put_hex(&mut line, &mut p, r as u32);
+            put_str(&mut line, &mut p, " caller=");
+            put_hex(&mut line, &mut p, caller);
+            emit(&line, p);
+        }
+        r
+    }
+}
+
+pub fn install_xign_trace_hooks() {
+    unsafe {
+        if !env_flag(b"AYODANCE_XTRACE\0") {
+            return;
+        }
+        let k = GetModuleHandleA(b"kernel32.dll\0".as_ptr());
+        if k.is_null() {
+            return;
+        }
+        log_bytes(
+            "prologue-LoadLibraryA",
+            GetProcAddress(k, b"LoadLibraryA\0".as_ptr()) as u32,
+            16,
+        );
+        log_bytes(
+            "prologue-GetProcAddress",
+            GetProcAddress(k, b"GetProcAddress\0".as_ptr()) as u32,
+            16,
+        );
+        let t = make_trampoline(GetProcAddress(k, b"LoadLibraryA\0".as_ptr()));
+        if !t.is_null() {
+            G_REAL_LOADA = Some(core::mem::transmute(t));
+            patch_export(k, b"LoadLibraryA\0", hook_load_library_a as usize as *const c_void);
+        }
+        let t = make_trampoline(GetProcAddress(k, b"LoadLibraryW\0".as_ptr()));
+        if !t.is_null() {
+            G_REAL_LOADW = Some(core::mem::transmute(t));
+            patch_export(k, b"LoadLibraryW\0", hook_load_library_w as usize as *const c_void);
+        }
+        let t = make_trampoline(GetProcAddress(k, b"GetProcAddress\0".as_ptr()));
+        if !t.is_null() {
+            G_REAL_GPA = Some(core::mem::transmute(t));
+            patch_export(k, b"GetProcAddress\0", hook_get_proc_address as usize as *const c_void);
+        }
+        log_str("AYODANCE_SHIM  xigncode trace hooks installed\n");
+    }
+}
+
+// ------------------------------------------------------------ exit process --
+extern "system" fn hook_exit_process(code: UINT) {
+    unsafe {
+        static mut REAL_EXIT: Option<extern "system" fn(UINT)> = None;
+        let caller = return_address();
+        let mut line = [0u8; 128];
+        let mut p = 0usize;
+        put_str(&mut line, &mut p, "AYODANCE_SHIM  ExitProcess(");
+        put_hex(&mut line, &mut p, code);
+        put_str(&mut line, &mut p, ") from ");
+        put_hex(&mut line, &mut p, caller);
+        put_str(&mut line, &mut p, " forwarding to RtlExitUserProcess\n");
+        log_raw(&line[..p]);
+        log_bytes("exit-site", caller.wrapping_sub(0x40), 0x90);
+        log_audition_stack("exit-stack");
+        log_bytes("exit-caller-a", 0x00CC_7010, 0xC0);
+        log_bytes("exit-caller-b", 0x00CD_F5E0, 0xC0);
+        log_bytes("exit-caller-c", 0x00CC_9900, 0x80);
+        log_dword("cb70", 0x03C4_EC70);
+        log_dword("cb4c", 0x03C4_EC4C);
+        log_dword("cb50", 0x03C4_EC50);
+        log_dword("cb54", 0x03C4_EC54);
+        log_dword("xignresult2", 0x03D0_2510);
+        log_bytes("crt-region", 0x00CD_F5A0, 0x300);
+        log_dword("iat-d4b1d4", 0x00D4_B1D4);
+        log_dword("iat-d4b1d8", 0x00D4_B1D8);
+        log_dword("iat-d4b1e0", 0x00D4_B1E0);
+        log_dword("iat-d4b254", 0x00D4_B254);
+        log_dword("iat-d4b268", 0x00D4_B268);
+        let t = *(0x00D4_B1D8 as *const u32);
+        if t != 0 {
+            log_bytes("iat-d4b1d8-target", t, 32);
+        }
+        let t = *(0x00D4_B1E0 as *const u32);
+        if t != 0 {
+            log_bytes("iat-d4b1e0-target", t, 32);
+        }
+        if REAL_EXIT.is_none() {
+            let f = GetProcAddress(
+                GetModuleHandleA(b"ntdll.dll\0".as_ptr()),
+                b"RtlExitUserProcess\0".as_ptr(),
+            );
+            if !f.is_null() {
+                REAL_EXIT = Some(core::mem::transmute(f));
+            }
+        }
+        if let Some(f) = REAL_EXIT {
+            f(code);
+        }
+        TerminateProcess(GetCurrentProcess(), code);
+        loop {
+            Sleep(1000);
+        }
+    }
+}
+
+extern "system" {
+    fn TerminateProcess(h: HANDLE, code: UINT) -> BOOL;
+}
+
+// ------------------------------------------------------------ message box --
+#[export_name = "g_box_rsp"]
+pub static mut G_BOX_RSP: u32 = 0;
+
+core::arch::global_asm!(
+    ".text",
+    ".globl _MsgBoxAThunk",
+    "_MsgBoxAThunk:",
+    "    movl %esp, _g_box_rsp",
+    "    call _MsgBoxAC",
+    "    ret $16",
+    options(att_syntax),
+);
+
+extern "C" {
+    fn MsgBoxAThunk();
+}
+
+#[no_mangle]
+pub extern "cdecl" fn MsgBoxAC(
+    _hwnd: HWND,
+    text: LPCSTR,
+    caption: LPCSTR,
+    _typ: UINT,
+) -> i32 {
+    unsafe {
+        let last_error = GetLastError();
+        let mut line = [0u8; 512];
+        let mut p = 0usize;
+        put_str(&mut line, &mut p, "AYODANCE_SHIM  MessageBoxA title=");
+        if !caption.is_null() {
+            let mut k = 0usize;
+            loop {
+                let c = *caption.add(k);
+                if c == 0 || p >= 200 {
+                    break;
+                }
+                put_byte(&mut line, &mut p, c);
+                k += 1;
+            }
+        }
+        put_str(&mut line, &mut p, " text=");
+        if !text.is_null() {
+            let mut k = 0usize;
+            loop {
+                let c = *text.add(k);
+                if c == 0 || p >= line.len() - 4 {
+                    break;
+                }
+                put_byte(&mut line, &mut p, c);
+                k += 1;
+            }
+        }
+        emit(&line, p);
+        let caller = G_BOX_RSP;
+        let mut cbuf = [0u8; 64];
+        let mut q = 0usize;
+        put_str(&mut cbuf, &mut q, "AYODANCE_SHIM  msgboxA caller=");
+        put_hex(&mut cbuf, &mut q, caller);
+        emit(&cbuf, q);
+        log_bytes("msgboxA-code", caller.wrapping_sub(0x30), 0x90);
+        log_game_frames("game-frames");
+        log_bytes("str-fmt", 0x0115_C8E8, 64);
+        log_bytes("str-txt", 0x0115_C9B0, 64);
+        log_bytes("str-b10", 0x0115_CB10, 64);
+        log_dword("xigncode-init-result", 0x03D0_2510);
+        log_dword("g64-sysenter-ptr", 0x03C4_EC64);
+        dump_box_sites(caller);
+        let mut ebuf = [0u8; 96];
+        let mut eq = 0usize;
+        put_str(&mut ebuf, &mut eq, "AYODANCE_SHIM  GetLastError at box=");
+        put_hex(&mut ebuf, &mut eq, last_error);
+        emit(&ebuf, eq);
+        start_window_watch();
+        redirect_box_return(G_BOX_RSP, caller);
+        watch_cell("msgboxA");
+        1
+    }
+}
+
+extern "system" fn hook_message_box_w(
+    _hwnd: HWND,
+    text: LPCWSTR,
+    caption: LPCWSTR,
+    _typ: UINT,
+) -> i32 {
+    unsafe {
+        let mut line = [0u8; 512];
+        let mut p = 0usize;
+        put_str(&mut line, &mut p, "AYODANCE_SHIM  MessageBoxW title=");
+        if !caption.is_null() {
+            let mut k = 0usize;
+            loop {
+                let c = *caption.add(k);
+                if c == 0 || p >= 200 {
+                    break;
+                }
+                put_byte(&mut line, &mut p, c as u8);
+                k += 1;
+            }
+        }
+        put_str(&mut line, &mut p, " text=");
+        if !text.is_null() {
+            let mut k = 0usize;
+            loop {
+                let c = *text.add(k);
+                if c == 0 || p >= line.len() - 4 {
+                    break;
+                }
+                put_byte(&mut line, &mut p, c as u8);
+                k += 1;
+            }
+        }
+        emit(&line, p);
+        watch_cell("msgboxW");
+        1
+    }
+}
+
+pub fn install_all(hinst: HMODULE) {
+    unsafe {
+        let _ = hinst;
+        let u = GetModuleHandleA(b"user32.dll\0".as_ptr());
+        patch_export(u, b"MessageBoxA\0", MsgBoxAThunk as usize as *const c_void);
+        patch_export(u, b"MessageBoxW\0", hook_message_box_w as usize as *const c_void);
+        let k = GetModuleHandleA(b"kernel32.dll\0".as_ptr());
+        patch_export(k, b"ExitProcess\0", hook_exit_process as usize as *const c_void);
+        crate::d3d::install_device_decref_hook();
+        crate::d3d::install_light_stubs();
+        crate::d3d::install_buffer_guard();
+        install_quit_hooks();
+        crate::xign::install_fake_xign();
+        crate::xign::install_xign_file_hooks();
+        crate::net::install_connect_shim();
+        crate::net::install_net_log_shim();
+        crate::d3d::install_d3dx_unwrap();
+        crate::d3d::install_trace_hooks();
+    }
+}
