@@ -147,12 +147,14 @@ patched_hits = find_all(data, PATCHD)
 if mode == "--restore":
     bak = so + ".bak"
     if os.path.exists(bak):
+        os.chmod(so, 0o644)
         shutil.copyfile(bak, so)
         print("restored from backup:", bak)
         sys.exit(0)
     if len(patched_hits) == 1:
         j = patched_hits[0] + SITE_OFF_IN_SIG
         data[j:j+5] = STOCK[SITE_OFF_IN_SIG:SITE_OFF_IN_SIG+5]
+        os.chmod(so, 0o644)
         open(so, "wb").write(data)
         print("reverse-patched (no backup found)")
         sys.exit(0)
@@ -184,13 +186,13 @@ PYEOF
 if [ "$MODE" = "--restore" ]; then
     for dir in "$W32" "$W64"; do
         [ -n "$dir" ] && [ -f "$dir/dwmapi.dll.bak" ] || continue
-        cp -p "$dir/dwmapi.dll.bak" "$dir/dwmapi.dll"
+        cp -fp "$dir/dwmapi.dll.bak" "$dir/dwmapi.dll"
         echo "restored $dir/dwmapi.dll from backup"
         rm -f "$dir/dwmapi_orig.dll"
         echo "removed $dir/dwmapi_orig.dll"
     done
     if [ -f "$PROTON/proton.bak" ]; then
-        cp -p "$PROTON/proton.bak" "$PROTON/proton"
+        cp -fp "$PROTON/proton.bak" "$PROTON/proton"
         chmod +x "$PROTON/proton"
         echo "restored proton script from proton.bak"
     fi
@@ -209,7 +211,7 @@ if [ "$MODE" = "--restore" ]; then
     done
     for dir in "$W32" "$W64"; do
         [ -n "$dir" ] && [ -f "$dir/version.dll.bak" ] || continue
-        cp -p "$dir/version.dll.bak" "$dir/version.dll"
+        cp -fp "$dir/version.dll.bak" "$dir/version.dll"
         rm -f "$dir/version_orig.dll"
         echo "restored $dir/version.dll from backup (migration cleanup)"
     done
