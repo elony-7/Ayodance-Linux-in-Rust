@@ -162,6 +162,7 @@ if [ "$MODE" = "--restore" ]; then
     fi
     if [ -f "$PROTON/proton.bak" ]; then
         cp -p "$PROTON/proton.bak" "$PROTON/proton"
+        chmod +x "$PROTON/proton"
         echo "restored proton script from proton.bak"
     fi
     for pfx in "${PREFIXES[@]}"; do
@@ -245,9 +246,11 @@ if ins < len(lines) and lines[ins].strip() == "":
 bak = pf + ".bak"
 if not os.path.exists(bak):
     shutil.copyfile(pf, bak)
+    os.chmod(bak, 0o755)  # copyfile drops the execute bit; proton must stay executable
     print("backup written:", bak)
 lines.insert(ins, '        append_to_env_str(self.env, "WINEDLLOVERRIDES", "version=n", ";")\n')
 open(pf, "w").write("".join(lines))
+os.chmod(pf, 0o755)
 print("injected version=n default into proton script")
 PYEOF
 fi
