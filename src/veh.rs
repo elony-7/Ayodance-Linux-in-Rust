@@ -854,12 +854,12 @@ fn shim_handler_inner(info: *mut EXCEPTION_POINTERS) -> LONG {
 pub extern "system" fn shim_handler(info: *mut EXCEPTION_POINTERS) -> LONG {
     unsafe {
         let code = (*(*info).exception_record).exception_code;
-        if code != 0x8000_0004 && InterlockedExchange(&mut G_IN_HANDLER, 1) != 0 {
+        if code != 0x8000_0004 && interlocked_exchange(&mut G_IN_HANDLER, 1) != 0 {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         let r = shim_handler_inner(info);
         if code != 0x8000_0004 {
-            InterlockedExchange(&mut G_IN_HANDLER, 0);
+            interlocked_exchange(&mut G_IN_HANDLER, 0);
         }
         r
     }

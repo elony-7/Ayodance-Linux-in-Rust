@@ -1175,7 +1175,7 @@ extern "cdecl" fn shim_device_decref(device: *mut c_void) -> LONG {
         {
             return G_REAL_DEVICE_DECREF.unwrap()(device);
         }
-        let now = InterlockedIncrement(device as *mut LONG);
+        let now = interlocked_increment(device as *mut LONG);
         if G_DECREf_SEEN < 8 {
             G_DECREf_SEEN += 1;
             let mut line = [0u8; 128];

@@ -158,8 +158,11 @@ extern "system" {
         flags: DWORD,
         tid: *mut DWORD,
     ) -> HANDLE;
-    pub fn InterlockedExchange(target: *mut LONG, value: LONG) -> LONG;
-    pub fn InterlockedIncrement(target: *mut LONG) -> LONG;
+    // NOTE: InterlockedExchange/Increment are intentionally NOT declared
+    // here. On i686-windows-gnu rustc lowers direct calls to them into a
+    // direct call *to the IAT slot address* (executing pointer bytes as
+    // code -> PRIV_INSTRUCTION crash inside our own VEH handler). Use the
+    // inline-asm implementations below instead.
     pub fn GetCurrentProcessId() -> DWORD;
     pub fn GetCurrentThreadId() -> DWORD;
 }
@@ -181,6 +184,36 @@ extern "system" {
         mbi: *mut MEMORY_BASIC_INFORMATION,
         len: usize,
     ) -> usize;
+}
+
+/// Atomic exchange via `lock xchg` (see note above re: kernel32 decl).
+#[inline(always)]
+pub fn interlocked_exchange(target: *mut LONG, value: LONG) -> LONG {
+    let mut v = value;
+    unsafe {
+        core::arch::asm!(
+            "xchg {v:e}, [{t:e}]",
+            t = in(reg) target,
+            v = inout(reg) v,
+            options(nostack),
+        );
+    }
+    v
+}
+
+/// Atomic increment via `lock xadd`, returns the new value.
+#[inline(always)]
+pub fn interlocked_increment(target: *mut LONG) -> LONG {
+    let mut one: LONG = 1;
+    unsafe {
+        core::arch::asm!(
+            "lock xadd [{t:e}], {v:e}",
+            t = in(reg) target,
+            v = inout(reg) one,
+            options(nostack),
+        );
+    }
+    one + 1
 }
 
 pub fn cstr(s: &str) -> *const u8 {
