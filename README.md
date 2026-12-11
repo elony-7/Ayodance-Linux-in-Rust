@@ -39,10 +39,13 @@ No game binaries, memory dumps, or logs are part of this repository.
 - ✅ **Rust port lobby-verified** (2026-12-12): this Rust build reaches
   the same flows (login → CAPTCHA → lobby, `LightEnable` CURRENT, ops
   repairs + packet exchange flowing, minutes-long play session)
-- 🔄 **Runner-contained `dwmapi.dll` architecture** (2026-12-12 refactor):
-  the shim now lives in the Proton runner (`proton-ayodance-fix`) with
-  zero game-folder changes; activation inside `Audition.exe` is being
-  verified on hardware
+- ✅ **Runner-contained `dwmapi.dll` architecture verified** (2026-12-12):
+  the shim lives in the Proton runner (`proton-ayodance-fix`) with zero
+  game-folder changes. (An earlier `version.dll` carrier loaded too
+  late — post-unpack — for the SysEnter hook; `dwmapi.dll` is statically
+  imported by `Audition.exe` and loads at import time like the old
+  proxy did. Verified in-game: stub calls, `LightEnable` CURRENT,
+  packets + ops repairs flowing.)
 - ⚠️ XIGNCODE3 server heartbeats are answered by our in-process stub; long
   in-lobby sessions are still being verified
 
