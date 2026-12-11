@@ -7,6 +7,8 @@ EXPORTS
     GetFileVersionInfoSizeExA = version_orig.GetFileVersionInfoSizeExA
     GetFileVersionInfoSizeExW = version_orig.GetFileVersionInfoSizeExW
     GetFileVersionInfoW = version_orig.GetFileVersionInfoW
+    GetFileVersionInfoByHandle = version_orig.GetFileVersionInfoByHandle
+    GetFileVersionInfoSizeW = version_orig.GetFileVersionInfoSizeW
     VerFindFileA = version_orig.VerFindFileA
     VerFindFileW = version_orig.VerFindFileW
     VerInstallFileA = version_orig.VerInstallFileA
