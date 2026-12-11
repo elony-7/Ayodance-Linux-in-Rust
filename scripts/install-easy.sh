@@ -86,7 +86,7 @@ download() { # download URL DEST
 }
 
 # ---------------------------------------------------------------- obtain pkg
-PKG_DIR="" DLL="" PATCH_SH="" INSTALL_SH=""
+PKG_DIR="" DLL="" DLL64="" PATCH_SH="" INSTALL_SH=""
 try_local() {
     local src="${BASH_SOURCE[0]:-}"
     [ -n "$src" ] && [ -f "$src" ] || return 1
@@ -94,9 +94,9 @@ try_local() {
     dir="$(cd "$(dirname "$src")" 2>/dev/null && pwd)" || return 1
     [ -f "$dir/patch-proton.sh" ] && [ -f "$dir/install.sh" ] || return 1
     if [ -f "$dir/../build/version.dll" ]; then
-        PKG_DIR="$dir/.."; DLL="$PKG_DIR/build/version.dll"
+        PKG_DIR="$dir/.."; DLL="$PKG_DIR/build/version.dll"; DLL64="$PKG_DIR/build/version64.dll"
     elif [ -f "$dir/../version.dll" ]; then
-        PKG_DIR="$dir/.."; DLL="$PKG_DIR/version.dll"
+        PKG_DIR="$dir/.."; DLL="$PKG_DIR/version.dll"; DLL64="$PKG_DIR/version64.dll"
     else
         return 1
     fi
@@ -122,7 +122,7 @@ try_release() {
     PKG_DIR="${WORK}/$asset.d/ayodance-linux-rust-${ver}"
     [ -d "$PKG_DIR" ] || PKG_DIR="$(find "${WORK}/$asset.d" -maxdepth 1 -type d -name 'ayodance-linux-rust-*' | head -n1)"
     [ -n "$PKG_DIR" ] && [ -f "$PKG_DIR/version.dll" ] || return 1
-    DLL="$PKG_DIR/version.dll"
+    DLL="$PKG_DIR/version.dll"; DLL64="$PKG_DIR/version64.dll"
     PATCH_SH="$PKG_DIR/scripts/patch-proton.sh"
     INSTALL_SH="$PKG_DIR/scripts/install.sh"
     ln -sfn "$PKG_DIR" "${WORK}/current"
@@ -151,7 +151,7 @@ try_clone_build() {
         fi
     fi
     (cd "${WORK}/src" && ./scripts/build.sh) || die "build failed."
-    PKG_DIR="${WORK}/src"; DLL="${WORK}/src/build/version.dll"
+    PKG_DIR="${WORK}/src"; DLL="${WORK}/src/build/version.dll"; DLL64="${WORK}/src/build/version64.dll"
     PATCH_SH="${WORK}/src/scripts/patch-proton.sh"
     INSTALL_SH="${WORK}/src/scripts/install.sh"
     ln -sfn "$PKG_DIR" "${WORK}/current"
@@ -322,7 +322,7 @@ fi
 say "Patching runner (ntdll fix + version.dll shim, signature-verified, backups kept)…"
 PREFIX_ARGS=()
 for pfx in "${PREFIXES[@]}"; do PREFIX_ARGS+=(--prefix "$pfx"); done
-"$PATCH_SH" "$PROTON" --dll "$DLL" "${PREFIX_ARGS[@]}" || die "patch refused for $PROTON (its ntdll differs from the verified build). Pick a different runner and re-run, or set PROTON_DIR=<other runner>." 4
+"$PATCH_SH" "$PROTON" --dll "$DLL" ${DLL64:+--dll64 "$DLL64"} "${PREFIX_ARGS[@]}" || die "patch refused for $PROTON (its ntdll differs from the verified build). Pick a different runner and re-run, or set PROTON_DIR=<other runner>." 4
 if [ "${#PREFIXES[@]}" -gt 0 ]; then
     say "Synced shim into existing prefix(es): ${PREFIXES[*]}"
 else

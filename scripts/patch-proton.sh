@@ -33,7 +33,10 @@ Usage: scripts/patch-proton.sh <proton-dir> [--dll <path-to-version.dll>] [--res
 
 Patches a Proton runner for AyoDance (ntdll Themida fix + version.dll shim).
   <proton-dir>     runner directory (e.g. ~/.local/share/Steam/compatibilitytools.d/Proton-Wineland Latest)
-  --dll PATH       built version.dll to install (default: repo build/version.dll)
+  --dll PATH       built 32-bit version.dll to install (default: repo build/version.dll)
+  --dll64 PATH     built 64-bit version.dll stub (default: repo build/version64.dll;
+                   required when the runner has an x86_64-windows dir, because
+                   the global version=n override also hits 64-bit processes)
   --prefix PATH    existing Wine prefix to sync syswow64 DLLs into (repeatable;
                    without it, Proton's timestamp refresh handles new prefixes,
                    but pre-existing prefixes keep their stale syswow64 copy)
@@ -43,12 +46,13 @@ Patches a Proton runner for AyoDance (ntdll Themida fix + version.dll shim).
 EOF
 }
 
-PROTON=""; MODE="patch"; DLL_SRC=""; NTDLL_ONLY=0; PREFIXES=()
+PROTON=""; MODE="patch"; DLL_SRC=""; DLL64_SRC=""; NTDLL_ONLY=0; PREFIXES=()
 while [ $# -gt 0 ]; do
     case "$1" in
         --restore) MODE="--restore"; shift ;;
         --ntdll-only) NTDLL_ONLY=1; shift ;;
         --dll) DLL_SRC="${2:?--dll needs a path}"; shift 2 ;;
+        --dll64) DLL64_SRC="${2:?--dll64 needs a path}"; shift 2 ;;
         --prefix) PREFIXES+=("${2:?--prefix needs a path}"); shift 2 ;;
         -h|--help) usage; exit 0 ;;
         -*) echo "error: unknown option $1" >&2; usage >&2; exit 2 ;;
@@ -76,6 +80,13 @@ for cand in \
     if [ -d "$cand" ]; then W32="$cand"; break; fi
 done
 
+W64=""
+for cand in \
+    "$PROTON/files/lib/wine/x86_64-windows" \
+    "$PROTON/lib/wine/x86_64-windows"; do
+    if [ -d "$cand" ]; then W64="$cand"; break; fi
+done
+
 # Resolve the shim DLL before changing anything (fail fast in patch mode).
 if [ "$MODE" != "--restore" ] && [ "$NTDLL_ONLY" != "1" ]; then
     if [ -z "$DLL_SRC" ]; then
@@ -93,6 +104,23 @@ if [ "$MODE" != "--restore" ] && [ "$NTDLL_ONLY" != "1" ]; then
         exit 1
     }
     [ -n "$W32" ] || { echo "error: i386-windows directory not found under $PROTON" >&2; exit 1; }
+    if [ -n "$W64" ] && [ -z "$DLL64_SRC" ]; then
+        for cand in \
+            "${VERSION64_DLL:-}" \
+            "$(dirname "$DLL_SRC")/version64.dll" \
+            "$SCRIPT_DIR/../build/version64.dll" \
+            "$PWD/build/version64.dll"; do
+            [ -n "$cand" ] && [ -f "$cand" ] && { DLL64_SRC="$cand"; break; }
+        done
+    fi
+    if [ -n "$W64" ]; then
+        [ -n "$DLL64_SRC" ] && [ -f "$DLL64_SRC" ] || {
+            echo "error: 64-bit version.dll stub not found (run scripts/build.sh, or pass --dll64)." >&2
+            echo "A native 64-bit version.dll is required alongside the 32-bit shim:" >&2
+            echo "the global version=n override also affects 64-bit processes (umu.exe -> msi.dll)." >&2
+            exit 1
+        }
+    fi
 fi
 
 python3 - "$SO" "$MODE" <<'PYEOF'
@@ -154,26 +182,29 @@ print("patched site at file offset", j, "in", so)
 PYEOF
 
 if [ "$MODE" = "--restore" ]; then
-    if [ -n "$W32" ] && [ -f "$W32/version.dll.bak" ]; then
-        cp -p "$W32/version.dll.bak" "$W32/version.dll"
-        echo "restored version.dll from version.dll.bak"
-        rm -f "$W32/version_orig.dll"
-        echo "removed version_orig.dll"
-    fi
+    for dir in "$W32" "$W64"; do
+        [ -n "$dir" ] && [ -f "$dir/version.dll.bak" ] || continue
+        cp -p "$dir/version.dll.bak" "$dir/version.dll"
+        echo "restored $dir/version.dll from backup"
+        rm -f "$dir/version_orig.dll"
+        echo "removed $dir/version_orig.dll"
+    done
     if [ -f "$PROTON/proton.bak" ]; then
         cp -p "$PROTON/proton.bak" "$PROTON/proton"
         chmod +x "$PROTON/proton"
         echo "restored proton script from proton.bak"
     fi
     for pfx in "${PREFIXES[@]}"; do
-        sw="$pfx/drive_c/windows/syswow64"
-        [ -d "$sw" ] || continue
-        if [ -f "$sw/version.dll.bak" ]; then
-            [ -L "$sw/version.dll" ] && rm -f "$sw/version.dll"
-            cp -fp "$sw/version.dll.bak" "$sw/version.dll"
-            echo "restored $sw/version.dll from backup"
-        fi
-        rm -f "$sw/version_orig.dll"
+        for sub in syswow64 system32; do
+            sw="$pfx/drive_c/windows/$sub"
+            [ -d "$sw" ] || continue
+            if [ -f "$sw/version.dll.bak" ]; then
+                [ -L "$sw/version.dll" ] && rm -f "$sw/version.dll"
+                cp -fp "$sw/version.dll.bak" "$sw/version.dll"
+                echo "restored $sw/version.dll from backup"
+            fi
+            rm -f "$sw/version_orig.dll"
+        done
         echo "cleaned prefix $pfx"
     done
     [ -f "$PROTON/version" ] && touch "$PROTON/version"
@@ -182,17 +213,23 @@ fi
 
 [ "$NTDLL_ONLY" = "1" ] && exit 0
 
-# --- version.dll shim -------------------------------------------------------
-if [ ! -f "$W32/version.dll.bak" ]; then
-    [ -f "$W32/version.dll" ] || { echo "error: stock version.dll not found in $W32" >&2; exit 1; }
-    cp -p "$W32/version.dll" "$W32/version.dll.bak"
-    echo "backup written: $W32/version.dll.bak"
-else
-    echo "backup already exists, keeping it: $W32/version.dll.bak"
-fi
-cp -fp "$W32/version.dll.bak" "$W32/version_orig.dll"
-cp -fp "$DLL_SRC" "$W32/version.dll"
-echo "installed version.dll shim (forwards to version_orig.dll): $W32/version.dll"
+# --- version.dll shim (both architectures) ----------------------------------
+install_shim_into() { # windir srcdll
+    local dir="$1" src="$2"
+    [ -n "$dir" ] && [ -d "$dir" ] || return 0
+    if [ ! -f "$dir/version.dll.bak" ]; then
+        [ -f "$dir/version.dll" ] || { echo "error: stock version.dll not found in $dir" >&2; exit 1; }
+        cp -p "$dir/version.dll" "$dir/version.dll.bak"
+        echo "backup written: $dir/version.dll.bak"
+    else
+        echo "backup already exists, keeping it: $dir/version.dll.bak"
+    fi
+    cp -fp "$dir/version.dll.bak" "$dir/version_orig.dll"
+    cp -fp "$src" "$dir/version.dll"
+    echo "installed version.dll shim (forwards to version_orig.dll): $dir/version.dll"
+}
+install_shim_into "$W32" "$DLL_SRC"
+[ -n "$W64" ] && install_shim_into "$W64" "$DLL64_SRC"
 
 # --- runner version bump: forces Proton to refresh existing prefixes ------
 if [ -f "$PROTON/version" ]; then
@@ -200,22 +237,28 @@ if [ -f "$PROTON/version" ]; then
     echo "touched runner version file (existing prefixes will refresh on next launch)"
 fi
 
-# --- existing-prefix sync: stale syswow64 copies shadow the runner shim -----
-for pfx in "${PREFIXES[@]}"; do
-    sw="$pfx/drive_c/windows/syswow64"
-    [ -d "$sw" ] || { echo "prefix $pfx: no syswow64 dir, skipping"; continue; }
+# --- existing-prefix sync: stale syswow64/system32 copies shadow the shim ---
+sync_prefix_arch() { # prefix subdir runner_windir srcdll
+    local pfx="$1" sub="$2" windir="$3" src="$4" sw
+    [ -n "$windir" ] && [ -n "$src" ] || return 0
+    sw="$pfx/drive_c/windows/$sub"
+    [ -d "$sw" ] || { echo "prefix $pfx: no $sub dir, skipping"; return 0; }
     if [ -f "$sw/version.dll" ] && [ ! -f "$sw/version.dll.bak" ] \
-       && ! cmp -s "$sw/version.dll" "$DLL_SRC" 2>/dev/null; then
+       && ! cmp -s "$sw/version.dll" "$src" 2>/dev/null; then
         cp -p "$sw/version.dll" "$sw/version.dll.bak"
         echo "backup written: $sw/version.dll.bak"
     fi
-    # syswow64 entries are often symlinks into another runner: unlink first
-    # so the copy lands in this prefix instead of writing through the link.
+    # syswow64/system32 entries are often symlinks into another runner:
+    # unlink first so copies land in this prefix, not through the link.
     [ -L "$sw/version.dll" ] && rm -f "$sw/version.dll"
-    cp -fp "$DLL_SRC" "$sw/version.dll"
+    cp -fp "$src" "$sw/version.dll"
     [ -L "$sw/version_orig.dll" ] && rm -f "$sw/version_orig.dll"
-    cp -fp "$W32/version.dll.bak" "$sw/version_orig.dll"
-    echo "synced prefix $pfx (syswow64/version.dll + version_orig.dll)"
+    cp -fp "$windir/version.dll.bak" "$sw/version_orig.dll"
+    echo "synced prefix $pfx ($sub/version.dll + version_orig.dll)"
+}
+for pfx in "${PREFIXES[@]}"; do
+    sync_prefix_arch "$pfx" syswow64 "$W32" "$DLL_SRC"
+    sync_prefix_arch "$pfx" system32 "$W64" "$DLL64_SRC"
 done
 
 # --- proton launch script: default WINEDLLOVERRIDES += version=n ----------

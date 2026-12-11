@@ -11,7 +11,10 @@ The project ships two small, reversible changes:
    exits during startup. The patch removes that one alignment check.
 2. **A `version.dll` shim inside the Proton runner** (Rust crate in `src/`,
    ported from the C++ proxy in the sibling `ayodance-linux` repo). Its
-   15 exports forward to `version_orig.dll` beside it; the shim proper
+   15 exports forward to `version_orig.dll` beside it (a forwards-only
+   64-bit stub sits in `x86_64-windows/` so the global `version=n`
+   override doesn't break 64-bit processes like `umu.exe`→`msi.dll`);
+   the shim proper
    activates only inside `Audition.exe` (process guard in `DllMain`) and
    repairs, in-process, the handful of places where Wine/Proton behaviour
    diverges from Windows: the protected module's manual mapping under

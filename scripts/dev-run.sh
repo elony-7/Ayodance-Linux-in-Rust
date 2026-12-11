@@ -21,7 +21,7 @@ fi
 # Deploy into the Proton runner only (idempotent; game dir untouched),
 # and sync the shim into the existing prefix's syswow64 (a stale stock
 # copy there would shadow the runner shim).
-"$ROOT/scripts/patch-proton.sh" "$PROTON" --dll "$ROOT/build/version.dll" --prefix "$PREFIX"
+"$ROOT/scripts/patch-proton.sh" "$PROTON" --dll "$ROOT/build/version.dll" --dll64 "$ROOT/build/version64.dll" --prefix "$PREFIX"
 
 # Fresh wineserver for the prefix.
 WINEPREFIX="$PREFIX" "$PROTON/files/bin/wineserver" -k 2>/dev/null || true
