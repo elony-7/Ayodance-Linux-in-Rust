@@ -1,5 +1,4 @@
 #![no_std]
-#![feature(lang_items)]
 // The port intentionally mirrors the C++ proxy's global-static state and
 // WinAPI naming; silence the resulting style lints (not bugs).
 #![allow(
@@ -30,8 +29,10 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
     loop {}
 }
 
-#[lang = "eh_personality"]
-extern "C" fn rust_eh_personality() {}
+// Satisfies libcore's eh_frame personality reference on stable
+// (the #[lang = "eh_personality"] route would require nightly).
+#[no_mangle]
+pub extern "C" fn rust_eh_personality() {}
 
 /// This DLL lives in the Proton runner as `dwmapi.dll` (exports forwarded
 /// to `dwmapi_orig`), so Wine loads it into many processes. Only the game
