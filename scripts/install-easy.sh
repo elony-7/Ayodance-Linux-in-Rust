@@ -1,7 +1,7 @@
 #!/bin/bash
 # AyoDance Linux (Rust) — one-command setup.
 #
-#   curl -fsSL https://raw.githubusercontent.com/elony-7/Ayodance-Linux-in-Rust/master/scripts/install-easy.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/elony-7/Ayodance-Linux-in-Rust/master/scripts/install-easy.sh -o /tmp/ayodance-install-easy.sh && bash /tmp/ayodance-install-easy.sh
 #
 # What it does, in order (each step is skippable/re-runnable):
 #   1. downloads the latest release tarball (prebuilt dwmapi.dll; falls
@@ -38,7 +38,7 @@ ASSUME_YES="${AYODANCE_EASY_ASSUME_YES:-0}"
 if [ ! -t 0 ] && [ -p /dev/stdin ] && { true </dev/tty; } 2>/dev/null; then
     echo "error: piped execution (curl | bash) breaks this installer's prompts." >&2
     echo "Please re-run with:" >&2
-    echo "  bash <(curl -fsSL https://raw.githubusercontent.com/elony-7/Ayodance-Linux-in-Rust/master/scripts/install-easy.sh)" >&2
+    echo "  curl -fsSL https://raw.githubusercontent.com/elony-7/Ayodance-Linux-in-Rust/master/scripts/install-easy.sh -o /tmp/ayodance-install-easy.sh && bash /tmp/ayodance-install-easy.sh" >&2
     exit 1
 fi
 
