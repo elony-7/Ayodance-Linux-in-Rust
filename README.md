@@ -140,8 +140,11 @@ AyoDance install.
    - **Path:** `<AyoDance dir>/patcher.exe` — *not* `Audition.exe`
      (the patcher supplies the `/T3ENTER` token the game needs)
    - **Prefix:** a fresh/empty folder, e.g. `~/Faugus/Ayodance`
-   - **Runner:** the Proton you patched in step 1 (it appears in the
-     runner list from `~/.local/share/Steam/compatibilitytools.d/`)
+   - **Runner:** `Proton-Ayodance-R` — the Rust build's runner name
+     (a shortcut to your patched runner in
+     `~/.local/share/Steam/compatibilitytools.d/`, distinct from the
+     C++ build's `Proton-Ayodance`; restart Faugus after install so
+     the list refreshes)
    - **Launch Arguments:** `PROTON_USE_WINED3D=1` — this is the only
      variable needed; all AyoDance fixes are on by default
 2. Click **Play**, then **Start** on the patcher, and log in as usual.
