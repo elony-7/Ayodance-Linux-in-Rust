@@ -31,6 +31,9 @@ No game binaries, memory dumps, or logs are part of this repository.
   zero-env Faugus session): after login the client enters the lobby,
   renders, stays connected, and gameplay works (see “Known-working
   configuration” below)
+- ✅ **Rust port lobby-verified** (2026-12-12): this Rust build reaches
+  the same flows (login → CAPTCHA → lobby, `LightEnable` CURRENT, ops
+  repairs + packet exchange flowing, minutes-long play session)
 - ⚠️ XIGNCODE3 server heartbeats are answered by our in-process stub; long
   in-lobby sessions are still being verified
 
