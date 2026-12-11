@@ -62,7 +62,10 @@ pub fn find_device_parent_ops() -> u32 {
             return 0;
         }
         let nsec = *(nt.add(6) as *const u16) as usize;
-        let sec = nt.add(24);
+        // IMAGE_FIRST_SECTION: optional header follows the 20-byte file
+        // header (offset 24 from NT headers start); sections come after it.
+        let size_opt = *(nt.add(20) as *const u16) as usize;
+        let sec = nt.add(24 + size_opt);
         let (mut tlo, mut thi, mut rlo, mut rhi) = (
             core::ptr::null::<u8>(),
             core::ptr::null::<u8>(),
