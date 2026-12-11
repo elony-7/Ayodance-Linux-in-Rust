@@ -5,8 +5,8 @@ fn main() {
     if target.contains("windows") {
         let def = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap())
             .join("src")
-            .join("version.def");
+            .join("dwmapi.def");
         println!("cargo:rustc-link-arg={}", def.display());
     }
-    println!("cargo:rerun-if-changed=src/version.def");
+    println!("cargo:rerun-if-changed=src/dwmapi.def");
 }

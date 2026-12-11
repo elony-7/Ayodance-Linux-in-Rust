@@ -4,14 +4,14 @@
 #   curl -fsSL https://raw.githubusercontent.com/elony-7/Ayodance-Linux-in-Rust/master/scripts/install-easy.sh | bash
 #
 # What it does, in order (each step is skippable/re-runnable):
-#   1. downloads the latest release tarball (prebuilt version.dll; falls
+#   1. downloads the latest release tarball (prebuilt dwmapi.dll; falls
 #      back to a git clone + local build if no release is published yet)
 #   2. finds your Proton runner (Steam / Faugus / Lutris / Bottles /
 #      Heroic), preferring the exact verified build, and patches it:
-#      ntdll Themida fix + version.dll shim in proton-ayodance-fix
+#      ntdll Themida fix + dwmapi.dll shim in proton-ayodance-fix
 #   3. if Faugus is present and not running: points your AyoDance entry
 #      at proton-ayodance-fix with PROTON_USE_WINED3D=1 and
-#      WINEDLLOVERRIDES=version=n (backed up first); otherwise prints
+#      WINEDLLOVERRIDES=dwmapi=n (backed up first); otherwise prints
 #      the exact GUI fields to set
 #
 # Nothing inside the AyoDance game folder is ever touched: the shim
@@ -93,10 +93,10 @@ try_local() {
     local dir
     dir="$(cd "$(dirname "$src")" 2>/dev/null && pwd)" || return 1
     [ -f "$dir/patch-proton.sh" ] && [ -f "$dir/install.sh" ] || return 1
-    if [ -f "$dir/../build/version.dll" ]; then
-        PKG_DIR="$dir/.."; DLL="$PKG_DIR/build/version.dll"; DLL64="$PKG_DIR/build/version64.dll"
-    elif [ -f "$dir/../version.dll" ]; then
-        PKG_DIR="$dir/.."; DLL="$PKG_DIR/version.dll"; DLL64="$PKG_DIR/version64.dll"
+    if [ -f "$dir/../build/dwmapi.dll" ]; then
+        PKG_DIR="$dir/.."; DLL="$PKG_DIR/build/dwmapi.dll"; DLL64="$PKG_DIR/build/dwmapi64.dll"
+    elif [ -f "$dir/../dwmapi.dll" ]; then
+        PKG_DIR="$dir/.."; DLL="$PKG_DIR/dwmapi.dll"; DLL64="$PKG_DIR/dwmapi64.dll"
     else
         return 1
     fi
@@ -121,8 +121,8 @@ try_release() {
     tar -xzf "${WORK}/$asset" -C "${WORK}/$asset.d" || return 1
     PKG_DIR="${WORK}/$asset.d/ayodance-linux-rust-${ver}"
     [ -d "$PKG_DIR" ] || PKG_DIR="$(find "${WORK}/$asset.d" -maxdepth 1 -type d -name 'ayodance-linux-rust-*' | head -n1)"
-    [ -n "$PKG_DIR" ] && [ -f "$PKG_DIR/version.dll" ] || return 1
-    DLL="$PKG_DIR/version.dll"; DLL64="$PKG_DIR/version64.dll"
+    [ -n "$PKG_DIR" ] && [ -f "$PKG_DIR/dwmapi.dll" ] || return 1
+    DLL="$PKG_DIR/dwmapi.dll"; DLL64="$PKG_DIR/dwmapi64.dll"
     PATCH_SH="$PKG_DIR/scripts/patch-proton.sh"
     INSTALL_SH="$PKG_DIR/scripts/install.sh"
     ln -sfn "$PKG_DIR" "${WORK}/current"
@@ -151,7 +151,7 @@ try_clone_build() {
         fi
     fi
     (cd "${WORK}/src" && ./scripts/build.sh) || die "build failed."
-    PKG_DIR="${WORK}/src"; DLL="${WORK}/src/build/version.dll"; DLL64="${WORK}/src/build/version64.dll"
+    PKG_DIR="${WORK}/src"; DLL="${WORK}/src/build/dwmapi.dll"; DLL64="${WORK}/src/build/dwmapi64.dll"
     PATCH_SH="${WORK}/src/scripts/patch-proton.sh"
     INSTALL_SH="${WORK}/src/scripts/install.sh"
     ln -sfn "$PKG_DIR" "${WORK}/current"
@@ -165,7 +165,7 @@ else
     try_release || try_clone_build
 fi
 [ -n "$DLL" ] && [ -f "$DLL" ] || die "could not obtain the proxy DLL."
-say "version.dll ready: $DLL"
+say "dwmapi.dll ready: $DLL"
 
 # ------------------------------------------------------------------- proton
 proton_so() {
@@ -251,7 +251,7 @@ fi
 
 # ------------------------------------------------- existing prefix sync --
 # A prefix created before the shim was installed keeps a stale stock
-# version.dll in syswow64/ that shadows the runner shim. Discover such
+# dwmapi.dll in syswow64/ that shadows the runner shim. Discover such
 # prefixes (Faugus library, default Faugus path, manual path, Lutris
 # YAMLs) and pass them to patch-proton.sh --prefix so it syncs them.
 # Missing/none is fine: brand-new prefixes inherit the DLLs at creation.
@@ -306,20 +306,20 @@ find_prefixes
 if [ "$DRYRUN" = "1" ]; then
     echo
     echo "DRY RUN — would now:"
-    echo "  1. patch runner $PROTON: ntdll fix + version.dll shim (in proton-ayodance-fix)"
+    echo "  1. patch runner $PROTON: ntdll fix + dwmapi.dll shim (in proton-ayodance-fix)"
     if [ "${#PREFIXES[@]}" -gt 0 ]; then
         for pfx in "${PREFIXES[@]}"; do echo "  2. sync existing prefix: $pfx"; done
     else
         echo "  2. no existing prefixes found to sync (new prefixes inherit automatically)"
     fi
-    echo "  3. point Faugus entry at proton-ayodance-fix + PROTON_USE_WINED3D=1 + WINEDLLOVERRIDES=version=n"
+    echo "  3. point Faugus entry at proton-ayodance-fix + PROTON_USE_WINED3D=1 + WINEDLLOVERRIDES=dwmapi=n"
     echo "  (game folder is never touched)"
     echo "Nothing was changed."
     exit 0
 fi
 
 # -------------------------------------------------------------------- patch
-say "Patching runner (ntdll fix + version.dll shim, signature-verified, backups kept)…"
+say "Patching runner (ntdll fix + dwmapi.dll shim, signature-verified, backups kept)…"
 PREFIX_ARGS=()
 for pfx in "${PREFIXES[@]}"; do PREFIX_ARGS+=(--prefix "$pfx"); done
 "$PATCH_SH" "$PROTON" --dll "$DLL" ${DLL64:+--dll64 "$DLL64"} "${PREFIX_ARGS[@]}" || die "patch refused for $PROTON (its ntdll differs from the verified build). Pick a different runner and re-run, or set PROTON_DIR=<other runner>." 4
@@ -355,10 +355,10 @@ fi
 FAUGUS_JSON="$HOME/.local/share/faugus-launcher/games.json"
 if [ -f "$FAUGUS_JSON" ]; then
     if pgrep -f "faugus[.]launcher|faugus[.]runner" >/dev/null 2>&1; then
-        warn "Faugus is currently running, so I won't edit its config. In Faugus: Edit your AyoDance game → Runner = $RUNNER_NAME, Launch Arguments = PROTON_USE_WINED3D=1 WINEDLLOVERRIDES=version=n (restart Faugus first so the runner list refreshes)."
-    elif prompt_yn "Point your Faugus AyoDance entry at $RUNNER_NAME + PROTON_USE_WINED3D=1 + WINEDLLOVERRIDES=version=n? (a backup is written first)" 1; then
+        warn "Faugus is currently running, so I won't edit its config. In Faugus: Edit your AyoDance game → Runner = $RUNNER_NAME, Launch Arguments = PROTON_USE_WINED3D=1 WINEDLLOVERRIDES=dwmapi=n (restart Faugus first so the runner list refreshes)."
+    elif prompt_yn "Point your Faugus AyoDance entry at $RUNNER_NAME + PROTON_USE_WINED3D=1 + WINEDLLOVERRIDES=dwmapi=n? (a backup is written first)" 1; then
         cp -f "$FAUGUS_JSON" "${FAUGUS_JSON}.bak-ayodance-easy"
-        python3 - "$FAUGUS_JSON" "$RUNNER_NAME" <<'PYEOF' || warn "Faugus config update failed; please set it in the GUI (Runner = $RUNNER_NAME, Launch Arguments includes PROTON_USE_WINED3D=1 WINEDLLOVERRIDES=version=n)."
+        python3 - "$FAUGUS_JSON" "$RUNNER_NAME" <<'PYEOF' || warn "Faugus config update failed; please set it in the GUI (Runner = $RUNNER_NAME, Launch Arguments includes PROTON_USE_WINED3D=1 WINEDLLOVERRIDES=dwmapi=n)."
 import json, re, sys
 path, runner = sys.argv[1], sys.argv[2]
 data = json.load(open(path))
@@ -379,8 +379,8 @@ for g in games:
                 out.append(a)
         if "PROTON_USE_WINED3D=1" not in out:
             out.append("PROTON_USE_WINED3D=1")
-        parts = [t for t in re.split(r"[,;]", dllovr) if t and not t.startswith("version=")]
-        parts.append("version=n")
+        parts = [t for t in re.split(r"[,;]", dllovr) if t and not t.startswith(("dwmapi=", "version="))]
+        parts.append("dwmapi=n")
         out.append("WINEDLLOVERRIDES=" + ",".join(parts))
         g["launch_arguments"] = " ".join(out)
         changed += 1

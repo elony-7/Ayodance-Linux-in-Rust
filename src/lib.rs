@@ -33,8 +33,8 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
 #[lang = "eh_personality"]
 extern "C" fn rust_eh_personality() {}
 
-/// This DLL lives in the Proton runner as `version.dll` (exports forwarded
-/// to `version_orig`), so Wine loads it into many processes. Only the game
+/// This DLL lives in the Proton runner as `dwmapi.dll` (exports forwarded
+/// to `dwmapi_orig`), so Wine loads it into many processes. Only the game
 /// process should initialize the shim; everything else stays inert.
 fn is_game_process() -> bool {
     unsafe {
@@ -65,7 +65,7 @@ pub extern "system" fn DllMain(
             // Before any of our machinery (logging/VEH/hooks) initializes.
             unsafe {
                 OutputDebugStringA(
-                    b"AYODANCE_SHIM version.dll loaded (non-game process, inert)\n\0".as_ptr(),
+                    b"AYODANCE_SHIM dwmapi.dll loaded (non-game process, inert)\n\0".as_ptr(),
                 );
             }
             return TRUE;

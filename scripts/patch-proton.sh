@@ -7,40 +7,40 @@
 #      Without it Wine rejects Audition's misaligned
 #      NtFreeVirtualMemory(MEM_RELEASE) call and the game exits at startup.
 #
-#   2. version.dll shim in files/lib/wine/i386-windows/:
-#          stock version.dll  -> version.dll.bak (once) + version_orig.dll
-#          our built version.dll -> version.dll   (exports forward to
+#   2. dwmapi.dll shim in files/lib/wine/i386-windows/:
+#          stock dwmapi.dll  -> dwmapi.dll.bak (once) + dwmapi_orig.dll
+#          our built dwmapi.dll -> dwmapi.dll   (exports forward to
 #                                                  version_orig.*)
 #      and the runner's `proton` launch script gains a default
-#      WINEDLLOVERRIDES "+version=n" entry (proton -> proton.bak, once),
+#      WINEDLLOVERRIDES "+dwmapi=n" entry (proton -> proton.bak, once),
 #      so Wine loads the native shim instead of its builtin stub.
 #      Our shim is inert in every process except Audition.exe.
 #
 # Nothing inside the game folder is ever touched by this script.
 #
 # Usage:
-#   scripts/patch-proton.sh <path-to-proton-dir> [--dll <built version.dll>] [--restore] [--ntdll-only]
+#   scripts/patch-proton.sh <path-to-proton-dir> [--dll <built dwmapi.dll>] [--restore] [--ntdll-only]
 #   scripts/patch-proton.sh --help
 #
 # --restore reverts ntdll (from .bak or by reverse-patching), restores
-# version.dll from version.dll.bak, removes version_orig.dll, and
+# dwmapi.dll from dwmapi.dll.bak, removes dwmapi_orig.dll, and
 # restores the proton script from proton.bak when present.
 set -eu
 
 usage() {
     cat <<'EOF'
-Usage: scripts/patch-proton.sh <proton-dir> [--dll <path-to-version.dll>] [--restore] [--ntdll-only]
+Usage: scripts/patch-proton.sh <proton-dir> [--dll <path-to-dwmapi.dll>] [--restore] [--ntdll-only]
 
-Patches a Proton runner for AyoDance (ntdll Themida fix + version.dll shim).
+Patches a Proton runner for AyoDance (ntdll Themida fix + dwmapi.dll shim).
   <proton-dir>     runner directory (e.g. ~/.local/share/Steam/compatibilitytools.d/Proton-Wineland Latest)
-  --dll PATH       built 32-bit version.dll to install (default: repo build/version.dll)
-  --dll64 PATH     built 64-bit version.dll stub (default: repo build/version64.dll;
+  --dll PATH       built 32-bit dwmapi.dll to install (default: repo build/dwmapi.dll)
+  --dll64 PATH     built 64-bit dwmapi.dll stub (default: repo build/dwmapi64.dll;
                    required when the runner has an x86_64-windows dir, because
-                   the global version=n override also hits 64-bit processes)
+                   the global dwmapi=n override also hits 64-bit processes)
   --prefix PATH    existing Wine prefix to sync syswow64 DLLs into (repeatable;
                    without it, Proton's timestamp refresh handles new prefixes,
                    but pre-existing prefixes keep their stale syswow64 copy)
-  --restore        revert ntdll.so, version.dll, and the proton script
+  --restore        revert ntdll.so, dwmapi.dll, and the proton script
   --ntdll-only     only apply the ntdll.so patch (patch-proton-ntdll.sh behaviour)
   -h, --help       this text
 EOF
@@ -91,33 +91,33 @@ done
 if [ "$MODE" != "--restore" ] && [ "$NTDLL_ONLY" != "1" ]; then
     if [ -z "$DLL_SRC" ]; then
         for cand in \
-            "${VERSION_DLL:-}" \
-            "$SCRIPT_DIR/../build/version.dll" \
-            "$PWD/build/version.dll" \
-            "$SCRIPT_DIR/../target/i686-pc-windows-gnu/release/version.dll"; do
+            "${DWMAPI_DLL:-${VERSION_DLL:-}}" \
+            "$SCRIPT_DIR/../build/dwmapi.dll" \
+            "$PWD/build/dwmapi.dll" \
+            "$SCRIPT_DIR/../target/i686-pc-windows-gnu/release/dwmapi.dll"; do
             [ -n "$cand" ] && [ -f "$cand" ] && { DLL_SRC="$cand"; break; }
         done
     fi
     [ -n "$DLL_SRC" ] && [ -f "$DLL_SRC" ] || {
-        echo "error: built version.dll not found (looked in repo build/ and target/)." >&2
-        echo "Run scripts/build.sh first, or pass --dll <path-to-version.dll>." >&2
+        echo "error: built dwmapi.dll not found (looked in repo build/ and target/)." >&2
+        echo "Run scripts/build.sh first, or pass --dll <path-to-dwmapi.dll>." >&2
         exit 1
     }
     [ -n "$W32" ] || { echo "error: i386-windows directory not found under $PROTON" >&2; exit 1; }
     if [ -n "$W64" ] && [ -z "$DLL64_SRC" ]; then
         for cand in \
-            "${VERSION64_DLL:-}" \
+            "${DWMAPI64_DLL:-${VERSION64_DLL:-}}" \
             "$(dirname "$DLL_SRC")/version64.dll" \
-            "$SCRIPT_DIR/../build/version64.dll" \
-            "$PWD/build/version64.dll"; do
+            "$SCRIPT_DIR/../build/dwmapi64.dll" \
+            "$PWD/build/dwmapi64.dll"; do
             [ -n "$cand" ] && [ -f "$cand" ] && { DLL64_SRC="$cand"; break; }
         done
     fi
     if [ -n "$W64" ]; then
         [ -n "$DLL64_SRC" ] && [ -f "$DLL64_SRC" ] || {
-            echo "error: 64-bit version.dll stub not found (run scripts/build.sh, or pass --dll64)." >&2
-            echo "A native 64-bit version.dll is required alongside the 32-bit shim:" >&2
-            echo "the global version=n override also affects 64-bit processes (umu.exe -> msi.dll)." >&2
+            echo "error: 64-bit dwmapi.dll stub not found (run scripts/build.sh, or pass --dll64)." >&2
+            echo "A native 64-bit dwmapi.dll is required alongside the 32-bit shim:" >&2
+            echo "the global dwmapi=n override also affects 64-bit processes (umu.exe -> msi.dll)." >&2
             exit 1
         }
     fi
@@ -183,11 +183,11 @@ PYEOF
 
 if [ "$MODE" = "--restore" ]; then
     for dir in "$W32" "$W64"; do
-        [ -n "$dir" ] && [ -f "$dir/version.dll.bak" ] || continue
-        cp -p "$dir/version.dll.bak" "$dir/version.dll"
-        echo "restored $dir/version.dll from backup"
-        rm -f "$dir/version_orig.dll"
-        echo "removed $dir/version_orig.dll"
+        [ -n "$dir" ] && [ -f "$dir/dwmapi.dll.bak" ] || continue
+        cp -p "$dir/dwmapi.dll.bak" "$dir/dwmapi.dll"
+        echo "restored $dir/dwmapi.dll from backup"
+        rm -f "$dir/dwmapi_orig.dll"
+        echo "removed $dir/dwmapi_orig.dll"
     done
     if [ -f "$PROTON/proton.bak" ]; then
         cp -p "$PROTON/proton.bak" "$PROTON/proton"
@@ -198,14 +198,20 @@ if [ "$MODE" = "--restore" ]; then
         for sub in syswow64 system32; do
             sw="$pfx/drive_c/windows/$sub"
             [ -d "$sw" ] || continue
-            if [ -f "$sw/version.dll.bak" ]; then
-                [ -L "$sw/version.dll" ] && rm -f "$sw/version.dll"
-                cp -fp "$sw/version.dll.bak" "$sw/version.dll"
-                echo "restored $sw/version.dll from backup"
+            if [ -f "$sw/dwmapi.dll.bak" ]; then
+                [ -L "$sw/dwmapi.dll" ] && rm -f "$sw/dwmapi.dll"
+                cp -fp "$sw/dwmapi.dll.bak" "$sw/dwmapi.dll"
+                echo "restored $sw/dwmapi.dll from backup"
             fi
-            rm -f "$sw/version_orig.dll"
+            rm -f "$sw/dwmapi_orig.dll"
         done
         echo "cleaned prefix $pfx"
+    done
+    for dir in "$W32" "$W64"; do
+        [ -n "$dir" ] && [ -f "$dir/version.dll.bak" ] || continue
+        cp -p "$dir/version.dll.bak" "$dir/version.dll"
+        rm -f "$dir/version_orig.dll"
+        echo "restored $dir/version.dll from backup (migration cleanup)"
     done
     [ -f "$PROTON/version" ] && touch "$PROTON/version"
     exit 0
@@ -213,21 +219,28 @@ fi
 
 [ "$NTDLL_ONLY" = "1" ] && exit 0
 
-# --- version.dll shim (both architectures) ----------------------------------
+# --- dwmapi.dll shim (both architectures) ----------------------------------
 install_shim_into() { # windir srcdll
     local dir="$1" src="$2"
     [ -n "$dir" ] && [ -d "$dir" ] || return 0
-    if [ ! -f "$dir/version.dll.bak" ]; then
-        [ -f "$dir/version.dll" ] || { echo "error: stock version.dll not found in $dir" >&2; exit 1; }
-        cp -p "$dir/version.dll" "$dir/version.dll.bak"
-        echo "backup written: $dir/version.dll.bak"
+    if [ ! -f "$dir/dwmapi.dll.bak" ]; then
+        [ -f "$dir/dwmapi.dll" ] || { echo "error: stock dwmapi.dll not found in $dir" >&2; exit 1; }
+        cp -p "$dir/dwmapi.dll" "$dir/dwmapi.dll.bak"
+        echo "backup written: $dir/dwmapi.dll.bak"
     else
-        echo "backup already exists, keeping it: $dir/version.dll.bak"
+        echo "backup already exists, keeping it: $dir/dwmapi.dll.bak"
     fi
-    cp -fp "$dir/version.dll.bak" "$dir/version_orig.dll"
-    cp -fp "$src" "$dir/version.dll"
-    echo "installed version.dll shim (forwards to version_orig.dll): $dir/version.dll"
+    cp -fp "$dir/dwmapi.dll.bak" "$dir/dwmapi_orig.dll"
+    cp -fp "$src" "$dir/dwmapi.dll"
+    echo "installed dwmapi.dll shim (forwards to dwmapi_orig.dll): $dir/dwmapi.dll"
 }
+# Migration: revert any previous version.dll shim in this runner first.
+for dir in "$W32" "$W64"; do
+    [ -n "$dir" ] && [ -f "$dir/version.dll.bak" ] || continue
+    cp -fp "$dir/version.dll.bak" "$dir/version.dll"
+    rm -f "$dir/version_orig.dll"
+    echo "reverted old version.dll shim in $dir"
+done
 install_shim_into "$W32" "$DLL_SRC"
 [ -n "$W64" ] && install_shim_into "$W64" "$DLL64_SRC"
 
@@ -243,25 +256,32 @@ sync_prefix_arch() { # prefix subdir runner_windir srcdll
     [ -n "$windir" ] && [ -n "$src" ] || return 0
     sw="$pfx/drive_c/windows/$sub"
     [ -d "$sw" ] || { echo "prefix $pfx: no $sub dir, skipping"; return 0; }
-    if [ -f "$sw/version.dll" ] && [ ! -f "$sw/version.dll.bak" ] \
-       && ! cmp -s "$sw/version.dll" "$src" 2>/dev/null; then
-        cp -p "$sw/version.dll" "$sw/version.dll.bak"
-        echo "backup written: $sw/version.dll.bak"
+    if [ -f "$sw/dwmapi.dll" ] && [ ! -f "$sw/dwmapi.dll.bak" ] \
+       && ! cmp -s "$sw/dwmapi.dll" "$src" 2>/dev/null; then
+        cp -p "$sw/dwmapi.dll" "$sw/dwmapi.dll.bak"
+        echo "backup written: $sw/dwmapi.dll.bak"
+    fi
+    # Migration: revert any previous version.dll shim in this prefix first.
+    if [ -f "$sw/version.dll.bak" ]; then
+        [ -L "$sw/version.dll" ] && rm -f "$sw/version.dll"
+        cp -fp "$sw/version.dll.bak" "$sw/version.dll"
+        rm -f "$sw/version_orig.dll"
+        echo "reverted old version.dll shim in $sw"
     fi
     # syswow64/system32 entries are often symlinks into another runner:
     # unlink first so copies land in this prefix, not through the link.
-    [ -L "$sw/version.dll" ] && rm -f "$sw/version.dll"
-    cp -fp "$src" "$sw/version.dll"
-    [ -L "$sw/version_orig.dll" ] && rm -f "$sw/version_orig.dll"
-    cp -fp "$windir/version.dll.bak" "$sw/version_orig.dll"
-    echo "synced prefix $pfx ($sub/version.dll + version_orig.dll)"
+    [ -L "$sw/dwmapi.dll" ] && rm -f "$sw/dwmapi.dll"
+    cp -fp "$src" "$sw/dwmapi.dll"
+    [ -L "$sw/dwmapi_orig.dll" ] && rm -f "$sw/dwmapi_orig.dll"
+    cp -fp "$windir/dwmapi.dll.bak" "$sw/dwmapi_orig.dll"
+    echo "synced prefix $pfx ($sub/dwmapi.dll + dwmapi_orig.dll)"
 }
 for pfx in "${PREFIXES[@]}"; do
     sync_prefix_arch "$pfx" syswow64 "$W32" "$DLL_SRC"
     sync_prefix_arch "$pfx" system32 "$W64" "$DLL64_SRC"
 done
 
-# --- proton launch script: default WINEDLLOVERRIDES += version=n ----------
+# --- proton launch script: default WINEDLLOVERRIDES += dwmapi=n ----------
 PROTON_SCRIPT="$PROTON/proton"
 if [ -f "$PROTON_SCRIPT" ]; then
     python3 - "$PROTON_SCRIPT" <<'PYEOF'
@@ -269,8 +289,18 @@ import os, shutil, sys
 
 pf = sys.argv[1]
 text = open(pf).read()
+if '"dwmapi=n"' in text:
+    print("proton script already defaults dwmapi=n")
+    sys.exit(0)
 if '"version=n"' in text:
-    print("proton script already defaults version=n")
+    # Migration: previous shim generation injected version=n; retarget it.
+    bak = pf + ".bak"
+    if not os.path.exists(bak):
+        shutil.copyfile(pf, bak)
+        os.chmod(bak, 0o755)
+    open(pf, "w").write(text.replace('"version=n"', '"dwmapi=n"'))
+    os.chmod(pf, 0o755)
+    print("migrated proton script override version=n -> dwmapi=n")
     sys.exit(0)
 lines = text.splitlines(True)
 anchor = None
@@ -279,7 +309,7 @@ for i, l in enumerate(lines):
         anchor = i
         break
 if anchor is None:
-    print("warning: WINEDLLOVERRIDES anchor not found in proton script; skipped injection (set WINEDLLOVERRIDES=version=n in your launcher instead)", file=sys.stderr)
+    print("warning: WINEDLLOVERRIDES anchor not found in proton script; skipped injection (set WINEDLLOVERRIDES=dwmapi=n in your launcher instead)", file=sys.stderr)
     sys.exit(0)
 ins = anchor + 1
 while ins < len(lines) and lines[ins].strip() != "":
@@ -291,9 +321,9 @@ if not os.path.exists(bak):
     shutil.copyfile(pf, bak)
     os.chmod(bak, 0o755)  # copyfile drops the execute bit; proton must stay executable
     print("backup written:", bak)
-lines.insert(ins, '        append_to_env_str(self.env, "WINEDLLOVERRIDES", "version=n", ";")\n')
+lines.insert(ins, '        append_to_env_str(self.env, "WINEDLLOVERRIDES", "dwmapi=n", ";")\n')
 open(pf, "w").write("".join(lines))
 os.chmod(pf, 0o755)
-print("injected version=n default into proton script")
+print("injected dwmapi=n default into proton script")
 PYEOF
 fi

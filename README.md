@@ -9,10 +9,10 @@ The project ships two small, reversible changes:
    (`scripts/patch-proton-ntdll.sh`). Audition calls `NtFreeVirtualMemory`
    with a misaligned `MEM_RELEASE` address; Wine rejects it and the game
    exits during startup. The patch removes that one alignment check.
-2. **A `version.dll` shim inside the Proton runner** (Rust crate in `src/`,
+2. **A `dwmapi.dll` shim inside the Proton runner** (Rust crate in `src/`,
    ported from the C++ proxy in the sibling `ayodance-linux` repo). Its
-   15 exports forward to `version_orig.dll` beside it (a forwards-only
-   64-bit stub sits in `x86_64-windows/` so the global `version=n`
+   84 exports (37 named + 47 ordinal) forward to `dwmapi_orig.dll` beside it (a forwards-only
+   64-bit stub sits in `x86_64-windows/` so the global `dwmapi=n`
    override doesn't break 64-bit processes like `umu.exe`→`msi.dll`);
    the shim proper
    activates only inside `Audition.exe` (process guard in `DllMain`) and
@@ -39,7 +39,7 @@ No game binaries, memory dumps, or logs are part of this repository.
 - ✅ **Rust port lobby-verified** (2026-12-12): this Rust build reaches
   the same flows (login → CAPTCHA → lobby, `LightEnable` CURRENT, ops
   repairs + packet exchange flowing, minutes-long play session)
-- 🔄 **Runner-contained `version.dll` architecture** (2026-12-12 refactor):
+- 🔄 **Runner-contained `dwmapi.dll` architecture** (2026-12-12 refactor):
   the shim now lives in the Proton runner (`proton-ayodance-fix`) with
   zero game-folder changes; activation inside `Audition.exe` is being
   verified on hardware
@@ -137,13 +137,13 @@ file). Undo with `--restore`:
 ```
 
 `install.sh` runs `patch-proton.sh`: the `ntdll.so` fix above plus the
-`version.dll` shim installed into `files/lib/wine/i386-windows/` (stock
-`version.dll` backed up as `version.dll.bak`, copied to
-`version_orig.dll` for forwarding) and a default
-`WINEDLLOVERRIDES += version=n` injected into the runner's `proton`
+`dwmapi.dll` shim installed into `files/lib/wine/i386-windows/` (stock
+`dwmapi.dll` backed up as `dwmapi.dll.bak`, copied to
+`dwmapi_orig.dll` for forwarding) and a default
+`WINEDLLOVERRIDES += dwmapi=n` injected into the runner's `proton`
 launch script. Existing Wine prefixes discovered on this machine
 (Faugus library, default Faugus/Lutris paths) get the shim synced into
-their `syswow64/` too, so a stale stock `version.dll` there can never
+their `syswow64/` too, so a stale stock `dwmapi.dll` there can never
 shadow it; the runner `version` file is also touched so Proton refreshes
 older prefixes on next launch. The game folder is never touched.
 (Upgrading from the
@@ -163,8 +163,8 @@ the genuine `TaskKeyHookWD.dll` and remove the renamed copy.)
      `~/.local/share/Steam/compatibilitytools.d/`, distinct from the
      C++ build's `Proton-Ayodance`; restart Faugus after install so
      the list refreshes)
-   - **Launch Arguments:** `PROTON_USE_WINED3D=1 WINEDLLOVERRIDES=version=n`
-     — all AyoDance fixes are on by default (`version=n` is also
+   - **Launch Arguments:** `PROTON_USE_WINED3D=1 WINEDLLOVERRIDES=dwmapi=n`
+     — all AyoDance fixes are on by default (`dwmapi=n` is also
      injected into the runner's `proton` script by the installer)
 2. Click **Play**, then **Start** on the patcher, and log in as usual.
 
@@ -179,8 +179,8 @@ one-time terminal steps above are only needed once per Proton runner.
 ./scripts/uninstall.sh --restore-game /path/to/AyoDance
 ```
 
-This restores the runner fully (`ntdll.so`, stock `version.dll`, original
-`proton` launch script; `version_orig.dll` removed), and with
+This restores the runner fully (`ntdll.so`, stock `dwmapi.dll`, original
+`proton` launch script; `dwmapi_orig.dll` removed), and with
 `--restore-game` puts back the genuine `TaskKeyHookWD.dll`.
 
 ## Developer workflow

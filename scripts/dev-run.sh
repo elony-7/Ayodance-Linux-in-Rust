@@ -1,5 +1,5 @@
 #!/bin/bash
-# Developer runner: build (unless SKIP_BUILD=1), install the version.dll
+# Developer runner: build (unless SKIP_BUILD=1), install the dwmapi.dll
 # shim into the Proton runner (game dir untouched), kill the prefix
 # wineserver, launch patcher.exe via umu-run.
 #   Usage: scripts/dev-run.sh <logdir> [ENV=VAL ...]
@@ -16,12 +16,12 @@ PROTON="${PROTONPATH:-$HOME/.local/share/Steam/compatibilitytools.d/proton-ayoda
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
     "$ROOT/scripts/build.sh"
 fi
-[ -f "$ROOT/build/version.dll" ] || { echo "error: build/version.dll missing" >&2; exit 1; }
+[ -f "$ROOT/build/dwmapi.dll" ] || { echo "error: build/dwmapi.dll missing" >&2; exit 1; }
 
 # Deploy into the Proton runner only (idempotent; game dir untouched),
 # and sync the shim into the existing prefix's syswow64 (a stale stock
 # copy there would shadow the runner shim).
-"$ROOT/scripts/patch-proton.sh" "$PROTON" --dll "$ROOT/build/version.dll" --dll64 "$ROOT/build/version64.dll" --prefix "$PREFIX"
+"$ROOT/scripts/patch-proton.sh" "$PROTON" --dll "$ROOT/build/dwmapi.dll" --dll64 "$ROOT/build/dwmapi64.dll" --prefix "$PREFIX"
 
 # Fresh wineserver for the prefix.
 WINEPREFIX="$PREFIX" "$PROTON/files/bin/wineserver" -k 2>/dev/null || true
@@ -37,7 +37,7 @@ export PROTON_USE_WINED3D="${PROTON_USE_WINED3D:-1}"
 export PROTON_LOG=1
 export PROTON_LOG_DIR="$LOGDIR"
 export WINEDEBUG="${WINEDEBUG:-+loaddll,+seh}"
-export WINEDLLOVERRIDES="version=n,winedbg.exe=d"
+export WINEDLLOVERRIDES="dwmapi=n,winedbg.exe=d"
 echo "launching patcher (logs: $LOGDIR, shim: /tmp/opencode/ayodance-shim/shim.log)"
 echo "click Start on the patcher when it appears."
 env "$@" "$HOME/.local/share/faugus-launcher/umu-run" "$GAME/patcher.exe" || true
