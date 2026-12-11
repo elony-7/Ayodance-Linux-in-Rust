@@ -22,7 +22,7 @@
 
 set -u
 
-REPO="elony-7/Ayodance-Linux-Rust"
+REPO="elony-7/Ayodance-Linux-in-Rust"
 BASE_URL="https://github.com/${REPO}"
 WORK="${XDG_DATA_HOME:-$HOME/.local/share}/ayodance-linux-rust-easy"
 DRYRUN="${AYODANCE_EASY_DRYRUN:-0}"

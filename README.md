@@ -84,7 +84,7 @@ a choice), patches/installs everything, and points your Faugus entry
 at the right runner:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/elony-7/Ayodance-Linux-Rust/master/scripts/install-easy.sh | bash
+curl -fsSL https://raw.githubusercontent.com/elony-7/Ayodance-Linux-in-Rust/master/scripts/install-easy.sh | bash
 ```
 
 Prerequisites: internet, a Proton runner installed (Steam/Faugus/etc.),
@@ -97,7 +97,7 @@ only:
 
 ```bash
 AYODANCE_EASY_DRYRUN=1 AYODANCE_EASY_ASSUME_YES=1 \
-  bash <(curl -fsSL https://raw.githubusercontent.com/elony-7/Ayodance-Linux-Rust/master/scripts/install-easy.sh)
+  bash <(curl -fsSL https://raw.githubusercontent.com/elony-7/Ayodance-Linux-in-Rust/master/scripts/install-easy.sh)
 ```
 
 Manual steps (what the script does for you) follow.
