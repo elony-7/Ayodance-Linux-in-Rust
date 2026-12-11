@@ -745,13 +745,13 @@ pub fn install_connect_shim() {
         let tr = make_trampoline_var(t);
         if !tr.is_null() {
             G_REAL_SELECT = Some(core::mem::transmute(tr));
-            patch_export(w, b"select\0", hook_select as usize as *const c_void);
+            patch_export(w, b"select\0", hook_select as *const () as usize as *const c_void);
         }
         let t = gp(b"WSAWaitForMultipleEvents\0");
         let tr = make_trampoline_var(t);
         if !tr.is_null() {
             G_REAL_WSAWAIT = Some(core::mem::transmute(tr));
-            patch_export(w, b"WSAWaitForMultipleEvents\0", hook_wsa_wait as usize as *const c_void);
+            patch_export(w, b"WSAWaitForMultipleEvents\0", hook_wsa_wait as *const () as usize as *const c_void);
         }
         let k32 = GetModuleHandleA(b"kernel32.dll\0".as_ptr());
         if !k32.is_null() {
@@ -764,13 +764,13 @@ pub fn install_connect_shim() {
         let tr = make_trampoline_var(t);
         if !tr.is_null() {
             G_REAL_EVENT_SELECT = Some(core::mem::transmute(tr));
-            patch_export(w, b"WSAEventSelect\0", hook_wsa_event_select as usize as *const c_void);
+            patch_export(w, b"WSAEventSelect\0", hook_wsa_event_select as *const () as usize as *const c_void);
         }
         let t = gp(b"WSACreateEvent\0");
         let tr = make_trampoline_var(t);
         if !tr.is_null() {
             G_REAL_CREATE_EVENT = Some(core::mem::transmute(tr));
-            patch_export(w, b"WSACreateEvent\0", hook_wsa_create_event as usize as *const c_void);
+            patch_export(w, b"WSACreateEvent\0", hook_wsa_create_event as *const () as usize as *const c_void);
         }
         if !k32.is_null() {
             let t = GetProcAddress(k32, b"WaitForSingleObject\0".as_ptr());
@@ -778,7 +778,7 @@ pub fn install_connect_shim() {
             let tr = make_trampoline_var(t);
             if !tr.is_null() {
                 G_REAL_WAIT_SINGLE = Some(core::mem::transmute(tr));
-                patch_export(k32, b"WaitForSingleObject\0", hook_wait_for_single_object as usize as *const c_void);
+                patch_export(k32, b"WaitForSingleObject\0", hook_wait_for_single_object as *const () as usize as *const c_void);
             }
         }
         let t = gp(b"WSAEnumNetworkEvents\0");
@@ -786,10 +786,10 @@ pub fn install_connect_shim() {
         let tr = make_trampoline_var(t);
         if !tr.is_null() {
             G_REAL_ENUM = Some(core::mem::transmute(tr));
-            patch_export(w, b"WSAEnumNetworkEvents\0", hook_enum_network_events as usize as *const c_void);
+            patch_export(w, b"WSAEnumNetworkEvents\0", hook_enum_network_events as *const () as usize as *const c_void);
         }
         if G_REAL_CONNECT.is_some() {
-            patch_export(w, b"connect\0", hook_connect as usize as *const c_void);
+            patch_export(w, b"connect\0", hook_connect as *const () as usize as *const c_void);
             log_str("AYODANCE_SHIM  synchronous-connect shim installed\n");
         } else {
             log_str("AYODANCE_SHIM  connect trampoline failed, shim skipped\n");
@@ -817,70 +817,70 @@ pub fn install_net_log_shim() {
         let tr = make_trampoline_var(t);
         if !tr.is_null() {
             G_REAL_SEND = Some(core::mem::transmute(tr));
-            patch_export(w, b"send\0", hook_send as usize as *const c_void);
+            patch_export(w, b"send\0", hook_send as *const () as usize as *const c_void);
         }
         let t = gp(b"recv\0");
         log_bytes("prologue-recv", t as u32, 16);
         let tr = make_trampoline_var(t);
         if !tr.is_null() {
             G_REAL_RECV = Some(core::mem::transmute(tr));
-            patch_export(w, b"recv\0", hook_recv as usize as *const c_void);
+            patch_export(w, b"recv\0", hook_recv as *const () as usize as *const c_void);
         }
         let t = gp(b"WSASend\0");
         log_bytes("prologue-WSASend", t as u32, 16);
         let tr = make_trampoline_var(t);
         if !tr.is_null() {
             G_REAL_WSA_SEND = Some(core::mem::transmute(tr));
-            patch_export(w, b"WSASend\0", hook_wsa_send as usize as *const c_void);
+            patch_export(w, b"WSASend\0", hook_wsa_send as *const () as usize as *const c_void);
         }
         let t = gp(b"WSARecv\0");
         log_bytes("prologue-WSARecv", t as u32, 16);
         let tr = make_trampoline_var(t);
         if !tr.is_null() {
             G_REAL_WSA_RECV = Some(core::mem::transmute(tr));
-            patch_export(w, b"WSARecv\0", hook_wsa_recv as usize as *const c_void);
+            patch_export(w, b"WSARecv\0", hook_wsa_recv as *const () as usize as *const c_void);
         }
         let t = gp(b"sendto\0");
         let tr = make_trampoline_var(t);
         if !tr.is_null() {
             G_REAL_SENDTO = Some(core::mem::transmute(tr));
-            patch_export(w, b"sendto\0", hook_send_to as usize as *const c_void);
+            patch_export(w, b"sendto\0", hook_send_to as *const () as usize as *const c_void);
         }
         let t = gp(b"recvfrom\0");
         let tr = make_trampoline_var(t);
         if !tr.is_null() {
             G_REAL_RECVFROM = Some(core::mem::transmute(tr));
-            patch_export(w, b"recvfrom\0", hook_recv_from as usize as *const c_void);
+            patch_export(w, b"recvfrom\0", hook_recv_from as *const () as usize as *const c_void);
         }
         let t = gp(b"WSASendTo\0");
         let tr = make_trampoline_var(t);
         if !tr.is_null() {
             G_REAL_WSA_SENDTO = Some(core::mem::transmute(tr));
-            patch_export(w, b"WSASendTo\0", hook_wsa_send_to as usize as *const c_void);
+            patch_export(w, b"WSASendTo\0", hook_wsa_send_to as *const () as usize as *const c_void);
         }
         let t = gp(b"WSARecvFrom\0");
         let tr = make_trampoline_var(t);
         if !tr.is_null() {
             G_REAL_WSA_RECVFROM = Some(core::mem::transmute(tr));
-            patch_export(w, b"WSARecvFrom\0", hook_wsa_recv_from as usize as *const c_void);
+            patch_export(w, b"WSARecvFrom\0", hook_wsa_recv_from as *const () as usize as *const c_void);
         }
         let t = gp(b"ioctlsocket\0");
         let tr = make_trampoline_var(t);
         if !tr.is_null() {
             G_REAL_IOCTLSOCKET_HOOK = Some(core::mem::transmute(tr));
-            patch_export(w, b"ioctlsocket\0", hook_ioctl_socket as usize as *const c_void);
+            patch_export(w, b"ioctlsocket\0", hook_ioctl_socket as *const () as usize as *const c_void);
         }
         let t = gp(b"getsockopt\0");
         let tr = make_trampoline_var(t);
         if !tr.is_null() {
             G_REAL_GETSOCKOPT = Some(core::mem::transmute(tr));
-            patch_export(w, b"getsockopt\0", hook_get_sock_opt as usize as *const c_void);
+            patch_export(w, b"getsockopt\0", hook_get_sock_opt as *const () as usize as *const c_void);
         }
         let t = gp(b"WSAIoctl\0");
         let tr = make_trampoline_var(t);
         if !tr.is_null() {
             G_REAL_WSAIOCTL = Some(core::mem::transmute(tr));
-            patch_export(w, b"WSAIoctl\0", hook_wsa_ioctl as usize as *const c_void);
+            patch_export(w, b"WSAIoctl\0", hook_wsa_ioctl as *const () as usize as *const c_void);
         }
         let mut line = [0u8; 192];
         let mut p = 0usize;

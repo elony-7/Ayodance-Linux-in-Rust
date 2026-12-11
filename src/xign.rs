@@ -367,11 +367,11 @@ pub extern "cdecl" fn ResPostLogC(hash: u32, md: u32, result: u32) -> u32 {
     static mut LOGGED: u32 = 0;
     if hash == 0x4E62_601B {
         log_str("AYODANCE_SHIM  resolve override RtlAddFunctionTable\n");
-        return stub_add_function_table as usize as u32;
+        return stub_add_function_table as *const () as usize as u32;
     }
     if hash == 0x2715_4A05 {
         log_str("AYODANCE_SHIM  resolve override RtlDeleteFunctionTable\n");
-        return stub_delete_function_table as usize as u32;
+        return stub_delete_function_table as *const () as usize as u32;
     }
     unsafe {
         if LOGGED >= 200 {
@@ -537,7 +537,7 @@ fn patch_xem_source(alloc_base: u32) {
         {
             let mut old: DWORD = 0;
             VirtualProtect(code as *mut c_void, 16, PAGE_EXECUTE_READWRITE, &mut old);
-            let rel = (ResThunk as usize).wrapping_sub((alloc_base + 0x16F0) as usize + 5) as u32;
+            let rel = (ResThunk as *const () as usize).wrapping_sub((alloc_base + 0x16F0) as usize + 5) as u32;
             *code = 0xE9;
             *code.add(1) = rel as u8;
             *code.add(2) = (rel >> 8) as u8;
@@ -564,7 +564,7 @@ fn patch_xem_source(alloc_base: u32) {
         {
             let mut old: DWORD = 0;
             VirtualProtect(code as *mut c_void, 16, PAGE_EXECUTE_READWRITE, &mut old);
-            let rel = (EntryThunk as usize).wrapping_sub((alloc_base + 0x1CC0) as usize + 5) as u32;
+            let rel = (EntryThunk as *const () as usize).wrapping_sub((alloc_base + 0x1CC0) as usize + 5) as u32;
             *code = 0xE9;
             *code.add(1) = rel as u8;
             *code.add(2) = (rel >> 8) as u8;
@@ -814,12 +814,12 @@ fn install_nt_file_hooks() {
         let t = make_trampoline_var(GetProcAddress(ntdll, b"NtCreateFile\0".as_ptr()));
         if !t.is_null() {
             G_REAL_NT_CREATE = Some(core::mem::transmute(t));
-            patch_export(ntdll, b"NtCreateFile\0", hook_nt_create_file as usize as *const c_void);
+            patch_export(ntdll, b"NtCreateFile\0", hook_nt_create_file as *const () as usize as *const c_void);
         }
         let t = make_trampoline_var(GetProcAddress(ntdll, b"NtOpenFile\0".as_ptr()));
         if !t.is_null() {
             G_REAL_NT_OPEN = Some(core::mem::transmute(t));
-            patch_export(ntdll, b"NtOpenFile\0", hook_nt_open_file as usize as *const c_void);
+            patch_export(ntdll, b"NtOpenFile\0", hook_nt_open_file as *const () as usize as *const c_void);
         }
         let t = make_trampoline_var(GetProcAddress(ntdll, b"NtDeviceIoControlFile\0".as_ptr()));
         if !t.is_null() {
@@ -827,7 +827,7 @@ fn install_nt_file_hooks() {
             patch_export(
                 ntdll,
                 b"NtDeviceIoControlFile\0",
-                hook_nt_device_io as usize as *const c_void,
+                hook_nt_device_io as *const () as usize as *const c_void,
             );
         }
         if G_REAL_NT_CREATE.is_some() && G_REAL_NT_OPEN.is_some() && G_REAL_NT_IO.is_some() {
@@ -850,22 +850,22 @@ pub fn install_xign_file_hooks() {
             let t = make_trampoline_var(GetProcAddress(k, b"CreateFileA\0".as_ptr()));
             if !t.is_null() {
                 G_REAL_CREATE_FILE_A = Some(core::mem::transmute(t));
-                patch_export(k, b"CreateFileA\0", hook_create_file_a as usize as *const c_void);
+                patch_export(k, b"CreateFileA\0", hook_create_file_a as *const () as usize as *const c_void);
             }
             let t = make_trampoline_var(GetProcAddress(k, b"CreateFileW\0".as_ptr()));
             if !t.is_null() {
                 G_REAL_CREATE_FILE_W = Some(core::mem::transmute(t));
-                patch_export(k, b"CreateFileW\0", hook_create_file_w as usize as *const c_void);
+                patch_export(k, b"CreateFileW\0", hook_create_file_w as *const () as usize as *const c_void);
             }
             let t = make_trampoline_var(GetProcAddress(k, b"VirtualAlloc\0".as_ptr()));
             if !t.is_null() {
                 G_REAL_VIRTUAL_ALLOC = Some(core::mem::transmute(t));
-                patch_export(k, b"VirtualAlloc\0", hook_virtual_alloc as usize as *const c_void);
+                patch_export(k, b"VirtualAlloc\0", hook_virtual_alloc as *const () as usize as *const c_void);
             }
             let t = make_trampoline_var(GetProcAddress(k, b"DeviceIoControl\0".as_ptr()));
             if !t.is_null() {
                 G_REAL_DEVICE_IO = Some(core::mem::transmute(t));
-                patch_export(k, b"DeviceIoControl\0", hook_device_io_control as usize as *const c_void);
+                patch_export(k, b"DeviceIoControl\0", hook_device_io_control as *const () as usize as *const c_void);
             }
         }
         let mut adv = GetModuleHandleA(b"advapi32.dll\0".as_ptr());
@@ -876,22 +876,22 @@ pub fn install_xign_file_hooks() {
             let t = make_trampoline_var(GetProcAddress(adv, b"OpenSCManagerA\0".as_ptr()));
             if !t.is_null() {
                 G_REAL_OPEN_SCM = Some(core::mem::transmute(t));
-                patch_export(adv, b"OpenSCManagerA\0", hook_open_sc_manager_a as usize as *const c_void);
+                patch_export(adv, b"OpenSCManagerA\0", hook_open_sc_manager_a as *const () as usize as *const c_void);
             }
             let t = make_trampoline_var(GetProcAddress(adv, b"CreateServiceA\0".as_ptr()));
             if !t.is_null() {
                 G_REAL_CREATE_SVC = Some(core::mem::transmute(t));
-                patch_export(adv, b"CreateServiceA\0", hook_create_service_a as usize as *const c_void);
+                patch_export(adv, b"CreateServiceA\0", hook_create_service_a as *const () as usize as *const c_void);
             }
             let t = make_trampoline_var(GetProcAddress(adv, b"StartServiceA\0".as_ptr()));
             if !t.is_null() {
                 G_REAL_START_SVC = Some(core::mem::transmute(t));
-                patch_export(adv, b"StartServiceA\0", hook_start_service_a as usize as *const c_void);
+                patch_export(adv, b"StartServiceA\0", hook_start_service_a as *const () as usize as *const c_void);
             }
             let t = make_trampoline_var(GetProcAddress(adv, b"OpenServiceA\0".as_ptr()));
             if !t.is_null() {
                 G_REAL_OPEN_SVC = Some(core::mem::transmute(t));
-                patch_export(adv, b"OpenServiceA\0", hook_open_service_a as usize as *const c_void);
+                patch_export(adv, b"OpenServiceA\0", hook_open_service_a as *const () as usize as *const c_void);
             }
         }
         install_nt_file_hooks();
@@ -942,14 +942,14 @@ extern "system" fn fake_xign_stub(a: i32, b: *mut c_void) -> i32 {
         if (0x03C4_EC00..0x03C4_ED00).contains(&av)
             && IsBadReadPtr(av as *const c_void, 4) == FALSE
         {
-            *(av as *mut usize) = stub_ret0 as usize;
+            *(av as *mut usize) = stub_ret0 as *const () as usize;
         }
         static mut FAKE_SESSION: [usize; 0x80] = [0; 0x80];
         static mut SESSION_READY: bool = false;
         if !SESSION_READY {
             SESSION_READY = true;
             for slot in FAKE_SESSION.iter_mut() {
-                *slot = fake_xign_stub as usize;
+                *slot = fake_xign_stub as *const () as usize;
             }
         }
         if !b.is_null() && IsBadReadPtr(b, 4) == FALSE {
@@ -959,7 +959,7 @@ extern "system" fn fake_xign_stub(a: i32, b: *mut c_void) -> i32 {
                 && (0x03C4_EC00..0x03C4_ED00).contains(&iv)
                 && IsBadReadPtr(inner as *const c_void, 4) == FALSE
             {
-                *(inner as *mut usize) = stub_ret0 as usize;
+                *(inner as *mut usize) = stub_ret0 as *const () as usize;
             } else {
                 *(b as *mut usize) = FAKE_SESSION.as_ptr() as usize;
             }
@@ -973,8 +973,8 @@ extern "system" fn fake_xign_stub(a: i32, b: *mut c_void) -> i32 {
 
 pub fn write_fake_globals() {
     unsafe {
-        let stub = fake_xign_stub as usize as u32;
-        let stub0 = stub_ret0 as usize as u32;
+        let stub = fake_xign_stub as *const () as usize as u32;
+        let stub0 = stub_ret0 as *const () as usize as u32;
         *(0x03C4_EC64 as *mut u32) = stub;
         *(0x03C4_EC54 as *mut u32) = stub;
         *(0x03C4_EC4C as *mut u32) = stub;
@@ -1079,7 +1079,7 @@ fn patch_cc2f10_entry(exe: HMODULE) {
         }
         DONE = true;
         G_CC2F10_BACK = site + 8;
-        patch_site(site, code, Cc2f10Thunk as usize, 3);
+        patch_site(site, code, Cc2f10Thunk as *const () as usize, 3);
         log_str("AYODANCE_SHIM  CC2F10 hook installed\n");
     }
 }
@@ -1105,7 +1105,7 @@ fn patch_cc2f10_callsite(exe: HMODULE) {
         DONE = true;
         G_CC2F10_ADDR = exe as u32 + (0x00CC_2F10 - 0x0040_0000);
         G_CC2F10_RET = site + 5;
-        patch_site(site, code, Cc2f10CallThunk as usize, 0);
+        patch_site(site, code, Cc2f10CallThunk as *const () as usize, 0);
         log_str("AYODANCE_SHIM  CC2D5C callsite hook installed\n");
     }
 }
@@ -1127,7 +1127,7 @@ fn verify_xign_patches(exe: HMODULE) {
             && c10.add(2).read() == 0xEC
         {
             G_CC2F10_BACK = site10 + 8;
-            patch_site(site10, c10, Cc2f10Thunk as usize, 3);
+            patch_site(site10, c10, Cc2f10Thunk as *const () as usize, 3);
             REV10 += 1;
             let mut line = [0u8; 192];
             let mut p = 0usize;
@@ -1138,7 +1138,7 @@ fn verify_xign_patches(exe: HMODULE) {
         if IsBadReadPtr(ccall as *const c_void, 5) == FALSE && ccall.read() == 0xE8 {
             G_CC2F10_ADDR = site10;
             G_CC2F10_RET = sitecall + 5;
-            patch_site(sitecall, ccall, Cc2f10CallThunk as usize, 0);
+            patch_site(sitecall, ccall, Cc2f10CallThunk as *const () as usize, 0);
             REVCALL += 1;
             let mut line = [0u8; 192];
             let mut p = 0usize;
@@ -1175,7 +1175,7 @@ extern "system" fn fake_xign_poll(_lp: LPVOID) -> DWORD {
                 && code.add(4).read() == 0xEC
             {
                 G_CC2F90_BACK = site + 9;
-                patch_site(site, code, Cc2f90Thunk as usize, 4);
+                patch_site(site, code, Cc2f90Thunk as *const () as usize, 4);
                 log_str("AYODANCE_SHIM  CC2F90 hook installed\n");
                 return 0;
             }
@@ -1207,7 +1207,7 @@ pub fn install_fake_xign() {
                 core::ptr::null_mut(),
             );
         }
-        let stub = fake_xign_stub as usize as u32;
+        let stub = fake_xign_stub as *const () as usize as u32;
         *(0x03C4_EC64 as *mut u32) = stub;
         *(0x03C4_EC54 as *mut u32) = stub;
         *(0x03C4_EC4C as *mut u32) = stub;

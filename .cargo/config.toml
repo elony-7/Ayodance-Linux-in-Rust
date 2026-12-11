@@ -5,5 +5,6 @@ rustflags = [
     "-C", "link-arg=-nostartfiles",
     "-C", "link-arg=-nodefaultlibs",
     "-C", "link-arg=-Wl,--entry,DllMain",
+    "-C", "link-arg=-Wl,--enable-stdcall-fixup",
     "-C", "link-arg=-lkernel32",
 ]

@@ -1,11 +1,11 @@
 [package]
 name = "ayodance-linux-rust"
-version = "0.2.1"
+version = "0.2.0"
 edition = "2021"
 description = "Audition AyoDance (Indonesia) on Linux via Wine/Proton: in-process compatibility proxy DLL (Rust port of the C++ proxy, same behaviour)."
 
 [lib]
-name = "TaskKeyHookWD"
+name = "version"
 crate-type = ["cdylib"]
 
 [profile.release]

@@ -11,8 +11,8 @@ cd "$ROOT"
 STAGE="dist/ayodance-linux-rust-$VERSION"
 rm -rf "$STAGE"
 mkdir -p "$STAGE/scripts"
-cp build/TaskKeyHookWD.dll "$STAGE/"
-cp scripts/patch-proton-ntdll.sh scripts/install.sh scripts/uninstall.sh scripts/install-easy.sh "$STAGE/scripts/"
+cp build/version.dll "$STAGE/"
+cp scripts/patch-proton.sh scripts/patch-proton-ntdll.sh scripts/install.sh scripts/uninstall.sh scripts/install-easy.sh "$STAGE/scripts/"
 cp README.md LICENSE "$STAGE/"
 chmod +x "$STAGE"/scripts/*.sh
 

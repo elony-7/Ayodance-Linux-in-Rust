@@ -1,26 +1,40 @@
 #!/bin/bash
-# Remove the proxy DLL and restore the genuine TaskKeyHookWD.dll.
-#   Usage: scripts/uninstall.sh <path-to-ayodance-dir>
+# Undo the runner preparation, and optionally restore a game folder that
+# still carries the old TaskKeyHookWD.dll proxy from a previous release.
+#
+#   Usage:
+#     scripts/uninstall.sh <path-to-proton-dir>          # restore runner (ntdll + version.dll + proton script)
+#     scripts/uninstall.sh --restore-game <ayodance-dir> # restore genuine TaskKeyHookWD.dll, drop _real copy
 set -eu
 
-GAME="${1:?usage: uninstall.sh <path-to-ayodance-dir>}"
-[ -f "$GAME/Audition.exe" ] || { echo "error: $GAME/Audition.exe not found; is this the AyoDance folder?" >&2; exit 1; }
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
-bak="$GAME/TaskKeyHookWD.before.dll"
-real="$GAME/TaskKeyHookWD_real.dll"
-
-if [ -f "$bak" ]; then
-    cp -f "$bak" "$GAME/TaskKeyHookWD.dll"
-    chmod 644 "$GAME/TaskKeyHookWD.dll"
-    rm -f "$real"
-    echo "restored original from TaskKeyHookWD.before.dll"
-elif [ -f "$real" ]; then
-    mv -f "$real" "$GAME/TaskKeyHookWD.dll"
-    echo "restored original from TaskKeyHookWD_real.dll"
-else
-    echo "error: no backup found (neither TaskKeyHookWD.before.dll nor TaskKeyHookWD_real.dll)." >&2
-    echo "The current TaskKeyHookWD.dll was left untouched." >&2
-    exit 1
+if [ "${1:-}" = "--restore-game" ]; then
+    GAME="${2:?usage: uninstall.sh --restore-game <ayodance-dir>}"
+    [ -f "$GAME/Audition.exe" ] || { echo "error: $GAME/Audition.exe not found; is this the AyoDance folder?" >&2; exit 1; }
+    bak="$GAME/TaskKeyHookWD.before.dll"
+    real="$GAME/TaskKeyHookWD_real.dll"
+    if [ -f "$bak" ]; then
+        cp -f "$bak" "$GAME/TaskKeyHookWD.dll"
+        chmod 644 "$GAME/TaskKeyHookWD.dll"
+        echo "restored original from TaskKeyHookWD.before.dll"
+        if [ -f "$real" ]; then
+            rm -f "$real"
+            echo "removed TaskKeyHookWD_real.dll"
+        fi
+    elif [ -f "$real" ]; then
+        mv -f "$real" "$GAME/TaskKeyHookWD.dll"
+        echo "restored original from TaskKeyHookWD_real.dll"
+    else
+        echo "error: no backup found (neither TaskKeyHookWD.before.dll nor TaskKeyHookWD_real.dll)." >&2
+        echo "The current TaskKeyHookWD.dll was left untouched." >&2
+        exit 1
+    fi
+    echo "game folder restored to its original state."
+    exit 0
 fi
-echo "proxy removed. To also undo the Proton ntdll patch:"
-echo "  scripts/patch-proton-ntdll.sh <proton-dir> --restore"
+
+PROTON="${1:?usage: uninstall.sh <proton-dir> | --restore-game <ayodance-dir>}"
+"$ROOT/scripts/patch-proton.sh" "$PROTON" --restore
+echo "runner restored. (To also clean an old proxy install in the game folder:"
+echo "  scripts/uninstall.sh --restore-game <ayodance-dir>)"

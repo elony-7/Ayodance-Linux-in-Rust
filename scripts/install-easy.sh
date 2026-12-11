@@ -1,24 +1,26 @@
 #!/bin/bash
-# AyoDance Linux — one-command setup.
+# AyoDance Linux (Rust) — one-command setup.
 #
-#   curl -fsSL https://raw.githubusercontent.com/elony-7/Ayodance-Linux/master/scripts/install-easy.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/elony-7/Ayodance-Linux-in-Rust/master/scripts/install-easy.sh | bash
 #
 # What it does, in order (each step is skippable/re-runnable):
-#   1. downloads the latest release tarball (prebuilt proxy DLL; falls
+#   1. downloads the latest release tarball (prebuilt version.dll; falls
 #      back to a git clone + local build if no release is published yet)
 #   2. finds your Proton runner (Steam / Faugus / Lutris / Bottles /
-#      Heroic) and applies the ntdll patch (verifies signature first)
-#   3. finds your AyoDance game folder (Faugus library, common paths,
-#      or asks you for the path)
-#   4. installs the proxy DLL (original preserved as *_real.dll backup)
-#   5. if Faugus is present and not running: points your AyoDance entry
-#      at the patched runner + PROTON_USE_WINED3D=1 (backed up first);
-#      otherwise prints the exact GUI fields to set
+#      Heroic), preferring the exact verified build, and patches it:
+#      ntdll Themida fix + version.dll shim in proton-ayodance-fix
+#   3. if Faugus is present and not running: points your AyoDance entry
+#      at proton-ayodance-fix with PROTON_USE_WINED3D=1 and
+#      WINEDLLOVERRIDES=version=n (backed up first); otherwise prints
+#      the exact GUI fields to set
 #
-# Overrides: GAME_DIR=..., PROTON_DIR=..., AYODANCE_EASY_ASSUME_YES=1,
+# Nothing inside the AyoDance game folder is ever touched: the shim
+# lives entirely inside the Proton runner.
+#
+# Overrides: PROTON_DIR=..., AYODANCE_EASY_ASSUME_YES=1,
 #            AYODANCE_EASY_DRYRUN=1 (detect + print plan, change nothing)
-# Undo:      ~/.local/share/ayodance-linux-rust-easy/<version>/scripts/uninstall.sh <game-dir>
-#            plus patch-proton-ntdll.sh <proton-dir> --restore
+# Undo:      scripts/patch-proton.sh <runner> --restore   (runner fully reverted)
+#            scripts/uninstall.sh --restore-game <game-dir>  (only for old proxy installs)
 
 set -u
 
@@ -90,15 +92,15 @@ try_local() {
     [ -n "$src" ] && [ -f "$src" ] || return 1
     local dir
     dir="$(cd "$(dirname "$src")" 2>/dev/null && pwd)" || return 1
-    [ -f "$dir/patch-proton-ntdll.sh" ] && [ -f "$dir/install.sh" ] || return 1
-    if [ -f "$dir/../build/TaskKeyHookWD.dll" ]; then
-        PKG_DIR="$dir/.."; DLL="$PKG_DIR/build/TaskKeyHookWD.dll"
-    elif [ -f "$dir/../TaskKeyHookWD.dll" ]; then
-        PKG_DIR="$dir/.."; DLL="$PKG_DIR/TaskKeyHookWD.dll"
+    [ -f "$dir/patch-proton.sh" ] && [ -f "$dir/install.sh" ] || return 1
+    if [ -f "$dir/../build/version.dll" ]; then
+        PKG_DIR="$dir/.."; DLL="$PKG_DIR/build/version.dll"
+    elif [ -f "$dir/../version.dll" ]; then
+        PKG_DIR="$dir/.."; DLL="$PKG_DIR/version.dll"
     else
         return 1
     fi
-    PATCH_SH="$dir/patch-proton-ntdll.sh"; INSTALL_SH="$dir/install.sh"
+    PATCH_SH="$dir/patch-proton.sh"; INSTALL_SH="$dir/install.sh"
     return 0
 }
 
@@ -119,9 +121,9 @@ try_release() {
     tar -xzf "${WORK}/$asset" -C "${WORK}/$asset.d" || return 1
     PKG_DIR="${WORK}/$asset.d/ayodance-linux-rust-${ver}"
     [ -d "$PKG_DIR" ] || PKG_DIR="$(find "${WORK}/$asset.d" -maxdepth 1 -type d -name 'ayodance-linux-rust-*' | head -n1)"
-    [ -n "$PKG_DIR" ] && [ -f "$PKG_DIR/TaskKeyHookWD.dll" ] || return 1
-    DLL="$PKG_DIR/TaskKeyHookWD.dll"
-    PATCH_SH="$PKG_DIR/scripts/patch-proton-ntdll.sh"
+    [ -n "$PKG_DIR" ] && [ -f "$PKG_DIR/version.dll" ] || return 1
+    DLL="$PKG_DIR/version.dll"
+    PATCH_SH="$PKG_DIR/scripts/patch-proton.sh"
     INSTALL_SH="$PKG_DIR/scripts/install.sh"
     ln -sfn "$PKG_DIR" "${WORK}/current"
     return 0
@@ -133,8 +135,8 @@ try_clone_build() {
     mkdir -p "$WORK" || die "cannot create $WORK"
     rm -rf "${WORK}/src"
     git clone --depth 1 "${BASE_URL}.git" "${WORK}/src" || die "git clone failed."
-    if ! have i686-w64-mingw32-g++; then
-        echo "A compiler is needed for the fallback build (32-bit MinGW g++):"
+    if ! have i686-w64-mingw32-gcc; then
+        echo "A compiler is needed for the fallback build (32-bit MinGW gcc linker):"
         echo "  Arch:   sudo pacman -S mingw-w64-gcc"
         echo "  Debian/Ubuntu: sudo apt install g++-mingw-w64-i686"
         echo "  Fedora: sudo dnf install mingw32-gcc-c++"
@@ -149,8 +151,8 @@ try_clone_build() {
         fi
     fi
     (cd "${WORK}/src" && ./scripts/build.sh) || die "build failed."
-    PKG_DIR="${WORK}/src"; DLL="${WORK}/src/build/TaskKeyHookWD.dll"
-    PATCH_SH="${WORK}/src/scripts/patch-proton-ntdll.sh"
+    PKG_DIR="${WORK}/src"; DLL="${WORK}/src/build/version.dll"
+    PATCH_SH="${WORK}/src/scripts/patch-proton.sh"
     INSTALL_SH="${WORK}/src/scripts/install.sh"
     ln -sfn "$PKG_DIR" "${WORK}/current"
     return 0
@@ -163,7 +165,7 @@ else
     try_release || try_clone_build
 fi
 [ -n "$DLL" ] && [ -f "$DLL" ] || die "could not obtain the proxy DLL."
-say "Proxy DLL ready: $DLL"
+say "version.dll ready: $DLL"
 
 # ------------------------------------------------------------------- proton
 proton_so() {
@@ -215,7 +217,7 @@ find_protons() {
             so="$(proton_so "$d")" || continue
             if [ "$(runner_version "$d")" = "$VERIFIED_VERSION" ]; then
                 case "${d##*/}" in
-                    *Ayodance-R*|*ayodance-r*) TOOLS_R+=("$d") ;;
+                    proton-ayodance-fix) TOOLS_R+=("$d") ;;
                     *[Aa]yodance*) TOOLS_A+=("$d") ;;
                     *) TOOLS_V+=("$d") ;;
                 esac
@@ -242,140 +244,79 @@ if [ "$PVER" != "$VERIFIED_VERSION" ]; then
     prompt_yn "Continue with this runner anyway?" 1 || die "aborted before patching. Install $VERIFIED_VERSION (Faugus > Runners > Proton-Wineland) and re-run." 2
 fi
 
-# --------------------------------------------------------------------- game
-valid_game() { [ -f "$1/Audition.exe" ] && [ -f "$1/patcher.exe" ] && [ -f "$1/TaskKeyHookWD.dll" ]; }
+# (No game-folder discovery: nothing is installed into the game folder.
+# The shim lives inside the Proton runner; the game only needs to exist
+# and be launched with proton-ayodance-fix as its runner.)
 
-find_games() {
-    GAMES=()
-    local gp
-    # Faugus library entries pointing at a patcher.exe
-    if [ -f "$HOME/.local/share/faugus-launcher/games.json" ]; then
-        while IFS= read -r gp; do
-            [ -n "$gp" ] && valid_game "$gp" && GAMES+=("$gp")
-        done <<EOF
-$(python3 - "$HOME/.local/share/faugus-launcher/games.json" <<'PYEOF'
-import json, os, sys
-try:
-    data = json.load(open(sys.argv[1]))
-except Exception:
-    sys.exit(0)
-games = data if isinstance(data, list) else data.get("games", [])
-for g in games:
-    p = str(g.get("path", ""))
-    if p.endswith("patcher.exe"):
-        d = os.path.dirname(p)
-        if os.path.isfile(os.path.join(d, "Audition.exe")):
-            print(d)
-PYEOF
-)
-EOF
-    fi
-    local pat
-    for pat in \
-        "$HOME/Games/Ayodance" "$HOME/Games/Audition" "$HOME/Games/AyoDance" \
-        "$HOME"/Games/Ayodance* "$HOME"/Games/Audition* \
-        "$HOME/Desktop/Ayodance"* "$HOME/Documents/Ayodance"* \
-        /run/media/"$USER"/*/Games/Ayodance /run/media/"$USER"/*/Games/Audition* \
-        /run/media/"$USER"/*/*/Ayodance /run/media/"$USER"/*/*/Audition* \
-        /mnt/*/Games/Ayodance ; do
-        valid_game "$pat" && GAMES+=("$pat")
-    done
-    # dedupe preserving order
-    local out_g=() g seen=""
-    for g in "${GAMES[@]}"; do
-        case " $seen " in *" $g "*) ;; *) out_g+=("$g"); seen="$seen $g";; esac
-    done
-    GAMES=("${out_g[@]}")
-}
-
-say "Looking for your AyoDance installation…"
-if [ -n "${GAME_DIR:-}" ]; then
-    valid_game "$GAME_DIR" || die "GAME_DIR=$GAME_DIR does not look like an AyoDance folder (needs Audition.exe + patcher.exe + TaskKeyHookWD.dll)." 3
-    GAME="$GAME_DIR"
-else
-    find_games
-    if [ "${#GAMES[@]}" -gt 0 ]; then
-        GAME="$(pick 'Found AyoDance here — is this your game folder?' "${GAMES[@]}")"
-    else
-        echo "No installation auto-detected. If you already installed it somewhere, paste/type its path:"
-        GAME=""
-        local_try=0
-        while [ "$local_try" -lt 3 ]; do
-            printf 'Game folder path (~ supported): '
-            read -r GAME || GAME=""
-            GAME="${GAME/#\~/$HOME}"
-            GAME="${GAME%/}"
-            [ -n "$GAME" ] && valid_game "$GAME" && break
-            echo "  → not valid yet (needs Audition.exe + patcher.exe + TaskKeyHookWD.dll)"
-            GAME=""; local_try=$((local_try + 1))
-        done
-        [ -n "$GAME" ] || die "game not found. Install AyoDance first: download the official installer (Megaxus), add its patcher.exe in Faugus with any runner, run it once — then re-run this command." 3
-    fi
-fi
-say "Game folder: $GAME"
 
 if [ "$DRYRUN" = "1" ]; then
     echo
     echo "DRY RUN — would now:"
-    echo "  1. patch Proton ntdll in: $PROTON"
-    echo "  2. install proxy into:    $GAME"
-    echo "  3. create 'Proton-Ayodance-R' shortcut to it (if missing), point Faugus at it + PROTON_USE_WINED3D=1"
+    echo "  1. patch runner $PROTON: ntdll fix + version.dll shim (in proton-ayodance-fix)"
+    echo "  2. point Faugus entry at proton-ayodance-fix + PROTON_USE_WINED3D=1 + WINEDLLOVERRIDES=version=n"
+    echo "  (game folder is never touched)"
     echo "Nothing was changed."
     exit 0
 fi
 
 # -------------------------------------------------------------------- patch
-say "Patching Proton ntdll (one-time, signature-verified, backup kept)…"
-"$PATCH_SH" "$PROTON" || die "patch refused for $PROTON (its ntdll differs from the verified build). Pick a different runner and re-run, or set PROTON_DIR=<other runner>." 4
+say "Patching runner (ntdll fix + version.dll shim, signature-verified, backups kept)…"
+"$PATCH_SH" "$PROTON" --dll "$DLL" || die "patch refused for $PROTON (its ntdll differs from the verified build). Pick a different runner and re-run, or set PROTON_DIR=<other runner>." 4
 
-# Our verified runner "Proton-Ayodance-R" is nothing but a patched
+# Our verified runner "proton-ayodance-fix" is nothing but a patched
 # stock Wineland copy, so instead of shipping 1.7 GB we alias the name:
 # a symlink in compatibilitytools.d pointing at the patched runner.
 # Faugus/Steam list it by that name and future runs prefer it.
-if [ "$RUNNER_NAME" != "Proton-Ayodance-R" ]; then
-    ALIAS="$HOME/.local/share/Steam/compatibilitytools.d/Proton-Ayodance-R"
-    if [ ! -e "$ALIAS" ] && prompt_yn "Create the 'Proton-Ayodance-R' shortcut to this patched runner? (instant symlink, no copy)" 1; then
-        mkdir -p "$(dirname "$ALIAS")" && ln -s "$PROTON" "$ALIAS" && RUNNER_NAME="Proton-Ayodance-R"
+if [ "$RUNNER_NAME" != "proton-ayodance-fix" ]; then
+    ALIAS="$HOME/.local/share/Steam/compatibilitytools.d/proton-ayodance-fix"
+    if [ ! -e "$ALIAS" ] && prompt_yn "Create the 'proton-ayodance-fix' shortcut to this patched runner? (instant symlink, no copy)" 1; then
+        mkdir -p "$(dirname "$ALIAS")" && ln -s "$PROTON" "$ALIAS" && RUNNER_NAME="proton-ayodance-fix"
         say "Created $ALIAS -> $PROTON"
     elif [ -e "$ALIAS" ]; then
         # Alias already exists: use the canonical name for Faugus only if
         # it points at the runner we just patched, or is itself patched.
         _aso="$(proton_so "$ALIAS" 2>/dev/null || true)"
         if [ -L "$ALIAS" ] && [ "$(readlink -f "$ALIAS")" = "$(readlink -f "$PROTON")" ]; then
-            RUNNER_NAME="Proton-Ayodance-R"
+            RUNNER_NAME="proton-ayodance-fix"
         elif [ -n "$_aso" ] && proton_is_patched "$_aso"; then
-            RUNNER_NAME="Proton-Ayodance-R"
+            RUNNER_NAME="proton-ayodance-fix"
         fi
     fi
 fi
 
-# ------------------------------------------------------------------ install
-say "Installing proxy DLL into the game folder (original preserved)…"
-"$INSTALL_SH" "$GAME" "$DLL" || die "proxy install failed (see above)." 5
 
 # ------------------------------------------------------------------- faugus
 FAUGUS_JSON="$HOME/.local/share/faugus-launcher/games.json"
 if [ -f "$FAUGUS_JSON" ]; then
     if pgrep -f "faugus[.]launcher|faugus[.]runner" >/dev/null 2>&1; then
-        warn "Faugus is currently running, so I won't edit its config. In Faugus: Edit your AyoDance game → Runner = $RUNNER_NAME, Launch Arguments = PROTON_USE_WINED3D=1."
-    elif prompt_yn "Point your Faugus AyoDance entry at the patched runner + PROTON_USE_WINED3D=1? (a backup is written first)" 1; then
+        warn "Faugus is currently running, so I won't edit its config. In Faugus: Edit your AyoDance game → Runner = $RUNNER_NAME, Launch Arguments = PROTON_USE_WINED3D=1 WINEDLLOVERRIDES=version=n (restart Faugus first so the runner list refreshes)."
+    elif prompt_yn "Point your Faugus AyoDance entry at $RUNNER_NAME + PROTON_USE_WINED3D=1 + WINEDLLOVERRIDES=version=n? (a backup is written first)" 1; then
         cp -f "$FAUGUS_JSON" "${FAUGUS_JSON}.bak-ayodance-easy"
-        python3 - "$FAUGUS_JSON" "$RUNNER_NAME" "$GAME" <<'PYEOF' || warn "Faugus config update failed; please set it in the GUI (Runner = patched proton, Launch Arguments includes PROTON_USE_WINED3D=1)."
-import json, sys
-path, runner, game_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+        python3 - "$FAUGUS_JSON" "$RUNNER_NAME" <<'PYEOF' || warn "Faugus config update failed; please set it in the GUI (Runner = $RUNNER_NAME, Launch Arguments includes PROTON_USE_WINED3D=1 WINEDLLOVERRIDES=version=n)."
+import json, re, sys
+path, runner = sys.argv[1], sys.argv[2]
 data = json.load(open(path))
 games = data if isinstance(data, list) else data.get("games", [])
 changed = 0
 for g in games:
     p = str(g.get("path", ""))
     title = str(g.get("title", "")).lower()
-    if p.endswith("patcher.exe") and (game_dir in p or "ayodance" in title or "audition" in title):
+    if p.endswith("patcher.exe") and ("ayodance" in title or "audition" in title or "ayodance" in p.lower()):
         g["runner"] = runner
-        args = str(g.get("launch_arguments", "")).split()
-        args = ["PROTON_USE_WINED3D=1" if a.startswith("PROTON_USE_WINED3D=") else a for a in args]
-        if "PROTON_USE_WINED3D=1" not in args:
-            args.append("PROTON_USE_WINED3D=1")
-        g["launch_arguments"] = " ".join(args)
+        out, dllovr = [], ""
+        for a in str(g.get("launch_arguments", "")).split():
+            if a.startswith("PROTON_USE_WINED3D="):
+                out.append("PROTON_USE_WINED3D=1")
+            elif a.startswith("WINEDLLOVERRIDES="):
+                dllovr = a.split("=", 1)[1]
+            else:
+                out.append(a)
+        if "PROTON_USE_WINED3D=1" not in out:
+            out.append("PROTON_USE_WINED3D=1")
+        parts = [t for t in re.split(r"[,;]", dllovr) if t and not t.startswith("version=")]
+        parts.append("version=n")
+        out.append("WINEDLLOVERRIDES=" + ",".join(parts))
+        g["launch_arguments"] = " ".join(out)
         changed += 1
 if changed:
     json.dump(data, open(path, "w"), indent=4)
@@ -397,6 +338,7 @@ cat <<EOF
    3. Log in (CAPTCHA as usual) — lobby, no extra settings needed
 
 Undo anytime:
-  $PKG_DIR/scripts/uninstall.sh "$GAME"
-  $PATCH_SH "$PROTON" --restore
+  $PKG_DIR/scripts/uninstall.sh "$PROTON"
+  (upgrading from the old game-dir proxy? also run:
+   $PKG_DIR/scripts/uninstall.sh --restore-game <your-ayodance-dir>)
 EOF

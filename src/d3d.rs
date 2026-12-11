@@ -136,7 +136,7 @@ extern "system" fn hook_direct3d_create9(sdk: u32) -> *mut c_void {
         if !r.is_null() {
             let vtbl = *(r as *const *mut usize);
             if IsBadReadPtr(vtbl as *const c_void, 17 * 4) == FALSE {
-                if vtbl.add(16).read() == CreateDeviceThunk as usize {
+                if vtbl.add(16).read() == CreateDeviceThunk as *const () as usize {
                     log_str("AYODANCE_SHIM  CreateDevice vtable already hooked (orig kept)\n");
                 } else {
                     let d3d9m = GetModuleHandleA(b"d3d9.dll\0".as_ptr());
@@ -155,10 +155,10 @@ extern "system" fn hook_direct3d_create9(sdk: u32) -> *mut c_void {
                         if G_ORIG_CREATE_DEVICE == 0 {
                             G_ORIG_CREATE_DEVICE = *vtbl.add(16) as u32;
                         }
-                        if G_ORIG_CREATE_DEVICE != CreateDeviceThunk as usize as u32 {
+                        if G_ORIG_CREATE_DEVICE != CreateDeviceThunk as *const () as usize as u32 {
                             let mut old: DWORD = 0;
                             VirtualProtect(vtbl.add(16) as *mut c_void, 4, PAGE_READWRITE, &mut old);
-                            *vtbl.add(16) = CreateDeviceThunk as usize;
+                            *vtbl.add(16) = CreateDeviceThunk as *const () as usize;
                             VirtualProtect(vtbl.add(16) as *mut c_void, 4, old, &mut old);
                             FlushInstructionCache(GetCurrentProcess(), vtbl.add(16) as *const c_void, 4);
                             log_str("AYODANCE_SHIM  CreateDevice vtable hook installed\n");
@@ -336,7 +336,7 @@ pub fn install_d3dx_unwrap() {
             let t = make_trampoline_var(GetProcAddress(d3d9m, b"Direct3DCreate9\0".as_ptr()));
             if !t.is_null() {
                 G_REAL_DIRECT3DCREATE9 = Some(core::mem::transmute(t));
-                patch_export(d3d9m, b"Direct3DCreate9\0", hook_direct3d_create9 as usize as *const c_void);
+                patch_export(d3d9m, b"Direct3DCreate9\0", hook_direct3d_create9 as *const () as usize as *const c_void);
             }
         }
         let mut dx = GetModuleHandleA(b"d3dx9_43.dll\0".as_ptr());
@@ -356,13 +356,13 @@ pub fn install_d3dx_unwrap() {
                 }
             }};
         }
-        hook1!(b"D3DXCreateTextureFromFileA\0", G_REAL_TEX_FILE_A, hook_tex_file_a);
-        hook1!(b"D3DXCreateTextureFromFileW\0", G_REAL_TEX_FILE_W, hook_tex_file_w);
-        hook1!(b"D3DXCreateTextureFromFileInMemory\0", G_REAL_TEX_MEM, hook_tex_mem);
-        hook1!(b"D3DXCreateTextureFromFileExA\0", G_REAL_TEX_FILE_EX_A, hook_tex_file_ex_a);
-        hook1!(b"D3DXCreateTextureFromFileExW\0", G_REAL_TEX_FILE_EX_W, hook_tex_file_ex_w);
-        hook1!(b"D3DXCreateTextureFromFileInMemoryEx\0", G_REAL_TEX_MEM_EX, hook_tex_mem_ex);
-        hook1!(b"D3DXCreateTexture\0", G_REAL_TEX_CREATE, hook_tex_create);
+        hook1!(b"D3DXCreateTextureFromFileA\0", G_REAL_TEX_FILE_A, hook_tex_file_a as *const ());
+        hook1!(b"D3DXCreateTextureFromFileW\0", G_REAL_TEX_FILE_W, hook_tex_file_w as *const ());
+        hook1!(b"D3DXCreateTextureFromFileInMemory\0", G_REAL_TEX_MEM, hook_tex_mem as *const ());
+        hook1!(b"D3DXCreateTextureFromFileExA\0", G_REAL_TEX_FILE_EX_A, hook_tex_file_ex_a as *const ());
+        hook1!(b"D3DXCreateTextureFromFileExW\0", G_REAL_TEX_FILE_EX_W, hook_tex_file_ex_w as *const ());
+        hook1!(b"D3DXCreateTextureFromFileInMemoryEx\0", G_REAL_TEX_MEM_EX, hook_tex_mem_ex as *const ());
+        hook1!(b"D3DXCreateTexture\0", G_REAL_TEX_CREATE, hook_tex_create as *const ());
         let mut line = [0u8; 256];
         let mut p = 0usize;
         put_str(&mut line, &mut p, "AYODANCE_SHIM  d3dx unwrap hooks: FA=");
@@ -773,8 +773,8 @@ fn install_sb_hooks(sb: *mut c_void) {
         }
         G_O_SB_RELEASE = Some(core::mem::transmute(*vtbl.add(2)));
         G_O_SB_APPLY = Some(core::mem::transmute(*vtbl.add(5)));
-        patch_vtable_slot(vtbl as *mut c_void, 2, hook_sb_release as usize as *const c_void);
-        patch_vtable_slot(vtbl as *mut c_void, 5, hook_sb_apply as usize as *const c_void);
+        patch_vtable_slot(vtbl as *mut c_void, 2, hook_sb_release as *const () as usize as *const c_void);
+        patch_vtable_slot(vtbl as *mut c_void, 5, hook_sb_apply as *const () as usize as *const c_void);
         G_PATCHED_SB_VTBL = vtbl as *mut c_void;
         log_str("AYODANCE_SHIM  stateblock vtable hooks installed\n");
     }
@@ -863,14 +863,14 @@ fn install_device_hooks(device: *mut c_void) {
         G_O_DEV_ESB = Some(core::mem::transmute(*vtbl.add(61)));
         G_O_DEV_SETSTREAM = Some(core::mem::transmute(*vtbl.add(100)));
         G_O_DEV_SETINDICES = Some(core::mem::transmute(*vtbl.add(104)));
-        patch_vtable_slot(vtbl as *mut c_void, 2, hook_dev_release as usize as *const c_void);
-        patch_vtable_slot(vtbl as *mut c_void, 16, hook_dev_reset as usize as *const c_void);
-        patch_vtable_slot(vtbl as *mut c_void, 53, hook_dev_light_enable as usize as *const c_void);
-        patch_vtable_slot(vtbl as *mut c_void, 59, hook_dev_create_sb as usize as *const c_void);
-        patch_vtable_slot(vtbl as *mut c_void, 60, hook_dev_begin_sb as usize as *const c_void);
-        patch_vtable_slot(vtbl as *mut c_void, 61, hook_dev_end_sb as usize as *const c_void);
-        patch_vtable_slot(vtbl as *mut c_void, 100, hook_dev_set_stream as usize as *const c_void);
-        patch_vtable_slot(vtbl as *mut c_void, 104, hook_dev_set_indices as usize as *const c_void);
+        patch_vtable_slot(vtbl as *mut c_void, 2, hook_dev_release as *const () as usize as *const c_void);
+        patch_vtable_slot(vtbl as *mut c_void, 16, hook_dev_reset as *const () as usize as *const c_void);
+        patch_vtable_slot(vtbl as *mut c_void, 53, hook_dev_light_enable as *const () as usize as *const c_void);
+        patch_vtable_slot(vtbl as *mut c_void, 59, hook_dev_create_sb as *const () as usize as *const c_void);
+        patch_vtable_slot(vtbl as *mut c_void, 60, hook_dev_begin_sb as *const () as usize as *const c_void);
+        patch_vtable_slot(vtbl as *mut c_void, 61, hook_dev_end_sb as *const () as usize as *const c_void);
+        patch_vtable_slot(vtbl as *mut c_void, 100, hook_dev_set_stream as *const () as usize as *const c_void);
+        patch_vtable_slot(vtbl as *mut c_void, 104, hook_dev_set_indices as *const () as usize as *const c_void);
         G_PATCHED_DEV_VTBL = vtbl as *mut c_void;
         log_str("AYODANCE_SHIM  device vtable trace hooks installed\n");
     }
@@ -968,14 +968,14 @@ extern "system" fn hook_w3d_reset(dev: *mut c_void, params: *mut c_void) -> i32 
 
 // ------------------------------------------------------------- watcher ----
 fn patch_copy_slots(base: *mut c_void) {
-    patch_vtable_slot(base, 2, hook_dev_release as usize as *const c_void);
-    patch_vtable_slot(base, 16, hook_dev_reset as usize as *const c_void);
-    patch_vtable_slot(base, 53, hook_dev_light_enable as usize as *const c_void);
-    patch_vtable_slot(base, 59, hook_dev_create_sb as usize as *const c_void);
-    patch_vtable_slot(base, 60, hook_dev_begin_sb as usize as *const c_void);
-    patch_vtable_slot(base, 61, hook_dev_end_sb as usize as *const c_void);
-    patch_vtable_slot(base, 100, hook_dev_set_stream as usize as *const c_void);
-    patch_vtable_slot(base, 104, hook_dev_set_indices as usize as *const c_void);
+    patch_vtable_slot(base, 2, hook_dev_release as *const () as usize as *const c_void);
+    patch_vtable_slot(base, 16, hook_dev_reset as *const () as usize as *const c_void);
+    patch_vtable_slot(base, 53, hook_dev_light_enable as *const () as usize as *const c_void);
+    patch_vtable_slot(base, 59, hook_dev_create_sb as *const () as usize as *const c_void);
+    patch_vtable_slot(base, 60, hook_dev_begin_sb as *const () as usize as *const c_void);
+    patch_vtable_slot(base, 61, hook_dev_end_sb as *const () as usize as *const c_void);
+    patch_vtable_slot(base, 100, hook_dev_set_stream as *const () as usize as *const c_void);
+    patch_vtable_slot(base, 104, hook_dev_set_indices as *const () as usize as *const c_void);
 }
 
 extern "system" fn trace_poll(_lp: LPVOID) -> DWORD {
@@ -1132,12 +1132,12 @@ pub fn install_trace_hooks() {
                 let t = make_trampoline_var(GetProcAddress(w3d, b"wined3d_stateblock_apply\0".as_ptr()));
                 if !t.is_null() {
                     G_REAL_W3D_APPLY = Some(core::mem::transmute(t));
-                    patch_export(w3d, b"wined3d_stateblock_apply\0", hook_w3d_apply as usize as *const c_void);
+                    patch_export(w3d, b"wined3d_stateblock_apply\0", hook_w3d_apply as *const () as usize as *const c_void);
                 }
                 let t = make_trampoline_var(GetProcAddress(w3d, b"wined3d_device_reset\0".as_ptr()));
                 if !t.is_null() {
                     G_REAL_W3D_RESET = Some(core::mem::transmute(t));
-                    patch_export(w3d, b"wined3d_device_reset\0", hook_w3d_reset as usize as *const c_void);
+                    patch_export(w3d, b"wined3d_device_reset\0", hook_w3d_reset as *const () as usize as *const c_void);
                 }
             }
         }
@@ -1154,7 +1154,7 @@ pub fn install_trace_hooks() {
 }
 
 // ------------------------------------------------------- device decref ----
-static mut G_DECREf_SEEN: u32 = 0;
+static mut G_DECREF_SEEN: u32 = 0;
 type PfnDeviceDecref = Option<extern "cdecl" fn(*mut c_void) -> LONG>;
 static mut G_REAL_DEVICE_DECREF: PfnDeviceDecref = None;
 static mut G_DECREF_T0: DWORD = 0;
@@ -1176,8 +1176,8 @@ extern "cdecl" fn shim_device_decref(device: *mut c_void) -> LONG {
             return G_REAL_DEVICE_DECREF.unwrap()(device);
         }
         let now = interlocked_increment(device as *mut LONG);
-        if G_DECREf_SEEN < 8 {
-            G_DECREf_SEEN += 1;
+        if G_DECREF_SEEN < 8 {
+            G_DECREF_SEEN += 1;
             let mut line = [0u8; 128];
             let mut p = 0usize;
             put_str(&mut line, &mut p, "AYODANCE_SHIM  device decref swallowed dev=");
@@ -1219,11 +1219,11 @@ pub fn install_device_decref_hook() {
             G_REAL_DEVICE_DECREF = Some(core::mem::transmute(tr));
         }
         G_DECREF_T0 = GetTickCount();
-        patch_export(w3d, b"wined3d_device_decref\0", shim_device_decref as usize as *const c_void);
+        patch_export(w3d, b"wined3d_device_decref\0", shim_device_decref as *const () as usize as *const c_void);
         let mut line = [0u8; 128];
         let mut p = 0usize;
         put_str(&mut line, &mut p, "AYODANCE_SHIM  device-decref hook -> ");
-        put_hex(&mut line, &mut p, shim_device_decref as usize as u32);
+        put_hex(&mut line, &mut p, shim_device_decref as *const () as usize as u32);
         put_str(&mut line, &mut p, " over ");
         put_hex(&mut line, &mut p, target as u32);
         emit(&line, p);
@@ -1259,12 +1259,12 @@ pub fn install_light_stubs() {
         patch_export(
             w3d,
             b"wined3d_stateblock_set_light_enable\0",
-            stub_set_light_enable as usize as *const c_void,
+            stub_set_light_enable as *const () as usize as *const c_void,
         );
         patch_export(
             w3d,
             b"wined3d_stateblock_set_light\0",
-            stub_set_light as usize as *const c_void,
+            stub_set_light as *const () as usize as *const c_void,
         );
         log_str("AYODANCE_SHIM  light stubs installed\n");
     }
@@ -1301,7 +1301,7 @@ extern "system" fn hook_buffer_get_parent(buffer: *mut c_void) -> *mut c_void {
             if !FAKE_READY {
                 FAKE_READY = true;
                 for slot in FAKE_VTBL.iter_mut() {
-                    *slot = fake_com_stub as usize;
+                    *slot = fake_com_stub as *const () as usize;
                 }
                 *(FAKE_PARENT.as_mut_ptr() as *mut usize) = FAKE_VTBL.as_ptr() as usize;
             }
@@ -1339,7 +1339,7 @@ pub fn install_buffer_guard() {
         let tr = make_trampoline_var(t);
         if !tr.is_null() {
             G_REAL_BUFFER_GET_PARENT = Some(core::mem::transmute(tr));
-            patch_export(w3d, b"wined3d_buffer_get_parent\0", hook_buffer_get_parent as usize as *const c_void);
+            patch_export(w3d, b"wined3d_buffer_get_parent\0", hook_buffer_get_parent as *const () as usize as *const c_void);
         }
         log_str("AYODANCE_SHIM  buffer_get_parent guard installed\n");
     }

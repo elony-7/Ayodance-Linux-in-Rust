@@ -215,7 +215,7 @@ extern "system" fn window_watch(_lp: LPVOID) -> DWORD {
         Sleep(400);
         let mut tick: u32 = 0;
         loop {
-            p_enum.unwrap()(probe_window as usize, 0);
+            p_enum.unwrap()(probe_window as *const () as usize, 0);
             tick = tick.wrapping_add(1);
             if tick % 3 == 0 {
                 let mut line = [0u8; 96];
@@ -308,7 +308,7 @@ pub fn install_post_quit_iat() {
         G_PQ_ORIG = Some(core::mem::transmute(old as *const c_void));
         let mut prot: DWORD = 0;
         VirtualProtect(cell as *mut c_void, 4, PAGE_READWRITE, &mut prot);
-        *cell = hook_post_quit as usize as u32;
+        *cell = hook_post_quit as *const () as usize as u32;
         VirtualProtect(cell as *mut c_void, 4, PAGE_READONLY, &mut prot);
         let mut line = [0u8; 192];
         let mut p = 0usize;
@@ -444,7 +444,7 @@ pub fn install_crt_exit_hook() {
         G_EXIT_BACK = target + 5;
         let mut old: DWORD = 0;
         VirtualProtect(code as *mut c_void, 16, PAGE_EXECUTE_READWRITE, &mut old);
-        let rel = (CrtExitThunk as usize).wrapping_sub(target as usize + 5) as u32;
+        let rel = (CrtExitThunk as *const () as usize).wrapping_sub(target as usize + 5) as u32;
         *code = 0xE9;
         *code.add(1) = rel as u8;
         *code.add(2) = (rel >> 8) as u8;
@@ -619,25 +619,25 @@ fn install_msg_hooks(u: HMODULE) {
         let tr = make_trampoline(t);
         if !tr.is_null() {
             G_REAL_GMA = Some(core::mem::transmute(tr));
-            patch_export(u, b"GetMessageA\0", hook_get_message_a as usize as *const c_void);
+            patch_export(u, b"GetMessageA\0", hook_get_message_a as *const () as usize as *const c_void);
         }
         let t = GetProcAddress(u, b"GetMessageW\0".as_ptr());
         let tr = make_trampoline(t);
         if !tr.is_null() {
             G_REAL_GMW = Some(core::mem::transmute(tr));
-            patch_export(u, b"GetMessageW\0", hook_get_message_w as usize as *const c_void);
+            patch_export(u, b"GetMessageW\0", hook_get_message_w as *const () as usize as *const c_void);
         }
         let t = GetProcAddress(u, b"PeekMessageA\0".as_ptr());
         let tr = make_trampoline(t);
         if !tr.is_null() {
             G_REAL_PMA = Some(core::mem::transmute(tr));
-            patch_export(u, b"PeekMessageA\0", hook_peek_message_a as usize as *const c_void);
+            patch_export(u, b"PeekMessageA\0", hook_peek_message_a as *const () as usize as *const c_void);
         }
         let t = GetProcAddress(u, b"PeekMessageW\0".as_ptr());
         let tr = make_trampoline(t);
         if !tr.is_null() {
             G_REAL_PMW = Some(core::mem::transmute(tr));
-            patch_export(u, b"PeekMessageW\0", hook_peek_message_w as usize as *const c_void);
+            patch_export(u, b"PeekMessageW\0", hook_peek_message_w as *const () as usize as *const c_void);
         }
     }
 }
@@ -706,13 +706,13 @@ pub fn install_quit_hooks() {
         if u.is_null() {
             return;
         }
-        patch_export(u, b"PostQuitMessage\0", hook_post_quit_export as usize as *const c_void);
+        patch_export(u, b"PostQuitMessage\0", hook_post_quit_export as *const () as usize as *const c_void);
         let t = GetProcAddress(u, b"DestroyWindow\0".as_ptr());
         let tr = make_trampoline_var(t);
         if !tr.is_null() {
             G_REAL_DESTROY = Some(core::mem::transmute(tr));
         }
-        patch_export(u, b"DestroyWindow\0", hook_destroy_window as usize as *const c_void);
+        patch_export(u, b"DestroyWindow\0", hook_destroy_window as *const () as usize as *const c_void);
         install_msg_hooks(u);
     }
 }
@@ -963,17 +963,17 @@ pub fn install_xign_trace_hooks() {
         let t = make_trampoline(GetProcAddress(k, b"LoadLibraryA\0".as_ptr()));
         if !t.is_null() {
             G_REAL_LOADA = Some(core::mem::transmute(t));
-            patch_export(k, b"LoadLibraryA\0", hook_load_library_a as usize as *const c_void);
+            patch_export(k, b"LoadLibraryA\0", hook_load_library_a as *const () as usize as *const c_void);
         }
         let t = make_trampoline(GetProcAddress(k, b"LoadLibraryW\0".as_ptr()));
         if !t.is_null() {
             G_REAL_LOADW = Some(core::mem::transmute(t));
-            patch_export(k, b"LoadLibraryW\0", hook_load_library_w as usize as *const c_void);
+            patch_export(k, b"LoadLibraryW\0", hook_load_library_w as *const () as usize as *const c_void);
         }
         let t = make_trampoline(GetProcAddress(k, b"GetProcAddress\0".as_ptr()));
         if !t.is_null() {
             G_REAL_GPA = Some(core::mem::transmute(t));
-            patch_export(k, b"GetProcAddress\0", hook_get_proc_address as usize as *const c_void);
+            patch_export(k, b"GetProcAddress\0", hook_get_proc_address as *const () as usize as *const c_void);
         }
         log_str("AYODANCE_SHIM  xigncode trace hooks installed\n");
     }
@@ -1162,10 +1162,10 @@ pub fn install_all(hinst: HMODULE) {
     unsafe {
         let _ = hinst;
         let u = GetModuleHandleA(b"user32.dll\0".as_ptr());
-        patch_export(u, b"MessageBoxA\0", MsgBoxAThunk as usize as *const c_void);
-        patch_export(u, b"MessageBoxW\0", hook_message_box_w as usize as *const c_void);
+        patch_export(u, b"MessageBoxA\0", MsgBoxAThunk as *const () as usize as *const c_void);
+        patch_export(u, b"MessageBoxW\0", hook_message_box_w as *const () as usize as *const c_void);
         let k = GetModuleHandleA(b"kernel32.dll\0".as_ptr());
-        patch_export(k, b"ExitProcess\0", hook_exit_process as usize as *const c_void);
+        patch_export(k, b"ExitProcess\0", hook_exit_process as *const () as usize as *const c_void);
         crate::d3d::install_device_decref_hook();
         crate::d3d::install_light_stubs();
         crate::d3d::install_buffer_guard();
