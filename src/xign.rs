@@ -1019,6 +1019,7 @@ extern "system" fn fake_xign_stub(a: i32, b: *mut c_void) -> i32 {
                 let framep = (&a as *const i32 as u32).wrapping_sub(0x20);
                 log_bytes("hb-stack", framep, 0x80);
                 crate::hooks::install_exit_iat_hooks();
+            crate::hooks::install_dinput_hooks();
                 flush_log();
                 crate::net::dump_net_ring("hb-stub");
                 flush_log();
@@ -1248,6 +1249,7 @@ extern "system" fn fake_xign_poll(_lp: LPVOID) -> DWORD {
             patch_cc2f10_callsite(exe);
             install_5940_stub();
             crate::hooks::install_exit_iat_hooks();
+            crate::hooks::install_dinput_hooks();
             if i > 5 {
                 verify_xign_patches(exe);
             }

@@ -165,6 +165,7 @@ extern "system" {
     // direct call *to the IAT slot address* (executing pointer bytes as
     // code -> PRIV_INSTRUCTION crash inside our own VEH handler). Use the
     // inline-asm implementations below instead.
+    pub fn ExitThread(code: DWORD);
     pub fn GetCurrentProcessId() -> DWORD;
     pub fn GetCurrentThreadId() -> DWORD;
 }

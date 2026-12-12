@@ -37,6 +37,9 @@ static mut G_REAL_GMW: PfnGetMessage = None;
 static mut G_REAL_PMA: PfnPeekMessage = None;
 static mut G_REAL_PMW: PfnPeekMessage = None;
 static mut G_REAL_DESTROY: PfnDestroyWindow = None;
+static mut DESTROY_GUARD_TID: u32 = 0;
+static mut DESTROY_GUARD_HWND: u32 = 0;
+static mut DESTROY_GUARD_DEPTH: u32 = 0;
 static mut G_PQ_ORIG: Option<extern "system" fn(i32)> = None;
 
 fn hx(v: u32) -> [u8; 8] {
@@ -481,12 +484,40 @@ extern "system" fn hook_destroy_window(hwnd: HWND) -> BOOL {
     put_hex(&mut line, &mut p, hwnd as u32);
     put_str(&mut line, &mut p, ") caller=");
     put_hex(&mut line, &mut p, caller);
+    put_str(&mut line, &mut p, " tid=");
+    put_hex(&mut line, &mut p, unsafe { GetCurrentThreadId() });
     unsafe {
         if !from_wined3d {
+            log_bytes("destroy-caller", caller.wrapping_sub(0x40), 0xC0);
             if let Some(f) = G_REAL_DESTROY {
+                // Re-entrancy guard: a real destroy can re-enter
+                // this hook for the same hwnd (e.g. from a WM_DESTROY
+                // wndproc). Swallow the nested call instead of
+                // recursing into the real destroy again.
+                let tid = GetCurrentThreadId();
+                let hv = hwnd as u32;
+                if DESTROY_GUARD_DEPTH > 0
+                    && DESTROY_GUARD_TID == tid
+                    && DESTROY_GUARD_HWND == hv
+                {
+                    put_str(&mut line, &mut p, " NESTED-SWALLOWED");
+                    emit(&line, p);
+                    return TRUE;
+                }
+                let (prev_tid, prev_hwnd, prev_depth) = (
+                    DESTROY_GUARD_TID,
+                    DESTROY_GUARD_HWND,
+                    DESTROY_GUARD_DEPTH,
+                );
+                DESTROY_GUARD_TID = tid;
+                DESTROY_GUARD_HWND = hv;
+                DESTROY_GUARD_DEPTH += 1;
                 put_str(&mut line, &mut p, " FORWARDED");
                 emit(&line, p);
                 let r = f(hwnd);
+                DESTROY_GUARD_TID = prev_tid;
+                DESTROY_GUARD_HWND = prev_hwnd;
+                DESTROY_GUARD_DEPTH = prev_depth;
                 let mut l2 = [0u8; 128];
                 let mut q = 0usize;
                 put_str(&mut l2, &mut q, "AYODANCE_SHIM  DestroyWindow forwarded returned ");
@@ -561,9 +592,76 @@ fn log_msg_event(what: &str, id: u32, hwnd: u32, wparam: u32) {
     emit(&line, p);
 }
 
+/// Novelty gate for message-wait ENTER/EXIT logging: returns the
+/// per-caller log count when this call should be logged (first 3
+/// per caller, then re-armed every 30s), 0 when suppressed. The
+/// normal pump caller burns its budget early; a park in a
+/// different code path shows up as a fresh caller.
+static mut MSGWAIT_TABLE: [(u32, u32, u32); 32] = [(0, 0, 0); 32];
+static mut MSGWAIT_NEXT: usize = 0;
+fn msgwait_gate(caller: u32) -> u32 {
+    unsafe {
+        if !in_client_image(caller) && !wait_log_worthy(caller) {
+            return 0;
+        }
+        let now = log_now_ms();
+        for slot in MSGWAIT_TABLE.iter_mut() {
+            if slot.0 == caller {
+                if slot.1 < 3 || now.wrapping_sub(slot.2) > 30000 {
+                    slot.1 += 1;
+                    slot.2 = now;
+                    return slot.1;
+                }
+                return 0;
+            }
+        }
+        let i = MSGWAIT_NEXT % 32;
+        MSGWAIT_NEXT += 1;
+        MSGWAIT_TABLE[i] = (caller, 1, now);
+        1
+    }
+}
+
+fn log_wait_enter(what: &str, caller: u32, extra: &str, count: u32) {
+    unsafe {
+        let mut line = [0u8; 256];
+        let mut p = 0usize;
+        put_str(&mut line, &mut p, "AYODANCE_SHIM  ");
+        put_str(&mut line, &mut p, what);
+        put_str(&mut line, &mut p, " ENTER caller=");
+        put_hex(&mut line, &mut p, caller);
+        put_str(&mut line, &mut p, " tid=");
+        put_hex(&mut line, &mut p, GetCurrentThreadId());
+        put_str(&mut line, &mut p, " ");
+        put_str(&mut line, &mut p, extra);
+        put_str(&mut line, &mut p, "\n");
+        log_raw(&line[..p]);
+        if count == 1 {
+            log_bytes("wait-caller", caller.wrapping_sub(0x40), 0xC0);
+        }
+    }
+}
+
 extern "system" fn hook_get_message_a(m: *mut MSG, h: HWND, f1: UINT, f2: UINT) -> i32 {
     unsafe {
+        let caller = return_address();
+        let logged = msgwait_gate(caller);
+        if logged > 0 {
+            log_wait_enter("GetMessageA", caller, "", logged);
+        }
         let r = G_REAL_GMA.unwrap()(m, h, f1, f2);
+        if logged > 0 {
+            let mut line = [0u8; 160];
+            let mut p = 0usize;
+            put_str(&mut line, &mut p, "AYODANCE_SHIM  GetMessageA EXIT r=");
+            put_hex(&mut line, &mut p, r as u32);
+            if r > 0 && !m.is_null() && IsBadReadPtr(m as *const c_void, 8) == FALSE {
+                put_str(&mut line, &mut p, " msg=");
+                put_hex(&mut line, &mut p, (*m).message);
+            }
+            put_str(&mut line, &mut p, "\n");
+            log_raw(&line[..p]);
+        }
         if r <= 0 {
             log_msg_event("GetMessageA-quit", 0x12, 0, r as u32);
         }
@@ -572,7 +670,24 @@ extern "system" fn hook_get_message_a(m: *mut MSG, h: HWND, f1: UINT, f2: UINT) 
 }
 extern "system" fn hook_get_message_w(m: *mut MSG, h: HWND, f1: UINT, f2: UINT) -> i32 {
     unsafe {
+        let caller = return_address();
+        let logged = msgwait_gate(caller);
+        if logged > 0 {
+            log_wait_enter("GetMessageW", caller, "", logged);
+        }
         let r = G_REAL_GMW.unwrap()(m, h, f1, f2);
+        if logged > 0 {
+            let mut line = [0u8; 160];
+            let mut p = 0usize;
+            put_str(&mut line, &mut p, "AYODANCE_SHIM  GetMessageW EXIT r=");
+            put_hex(&mut line, &mut p, r as u32);
+            if r > 0 && !m.is_null() && IsBadReadPtr(m as *const c_void, 8) == FALSE {
+                put_str(&mut line, &mut p, " msg=");
+                put_hex(&mut line, &mut p, (*m).message);
+            }
+            put_str(&mut line, &mut p, "\n");
+            log_raw(&line[..p]);
+        }
         if r <= 0 {
             log_msg_event("GetMessageW-quit", 0x12, 0, r as u32);
         }
@@ -619,25 +734,25 @@ extern "system" fn hook_peek_message_w(
 fn install_msg_hooks(u: HMODULE) {
     unsafe {
         let t = GetProcAddress(u, b"GetMessageA\0".as_ptr());
-        let tr = make_trampoline(t);
+        let tr = make_trampoline_var(t);
         if !tr.is_null() {
             G_REAL_GMA = Some(core::mem::transmute(tr));
             patch_export(u, b"GetMessageA\0", hook_get_message_a as *const () as usize as *const c_void);
         }
         let t = GetProcAddress(u, b"GetMessageW\0".as_ptr());
-        let tr = make_trampoline(t);
+        let tr = make_trampoline_var(t);
         if !tr.is_null() {
             G_REAL_GMW = Some(core::mem::transmute(tr));
             patch_export(u, b"GetMessageW\0", hook_get_message_w as *const () as usize as *const c_void);
         }
         let t = GetProcAddress(u, b"PeekMessageA\0".as_ptr());
-        let tr = make_trampoline(t);
+        let tr = make_trampoline_var(t);
         if !tr.is_null() {
             G_REAL_PMA = Some(core::mem::transmute(tr));
             patch_export(u, b"PeekMessageA\0", hook_peek_message_a as *const () as usize as *const c_void);
         }
         let t = GetProcAddress(u, b"PeekMessageW\0".as_ptr());
-        let tr = make_trampoline(t);
+        let tr = make_trampoline_var(t);
         if !tr.is_null() {
             G_REAL_PMW = Some(core::mem::transmute(tr));
             patch_export(u, b"PeekMessageW\0", hook_peek_message_w as *const () as usize as *const c_void);
@@ -715,13 +830,13 @@ pub fn install_quit_hooks() {
         if !tr.is_null() {
             G_REAL_DESTROY = Some(core::mem::transmute(tr));
             log_str("AYODANCE_SHIM  destroy trampoline ok\n");
-        } else if !t.is_null() {
-            // Wine builtin DestroyWindow has no hotpatch prologue
-            // to steal, so no trampoline; patch_export only
-            // redirects the export entry (code bytes untouched),
-            // so the pre-patch export address IS the real function.
-            G_REAL_DESTROY = Some(core::mem::transmute(t));
-            log_str("AYODANCE_SHIM  destroy trampoline failed; direct real addr\n");
+        } else {
+            // No trampoline: leave G_REAL_DESTROY unset. NEVER fall
+            // back to the raw target address -- patch_export inline-
+            // hooks those bytes with a jmp to our hook, so calling
+            // the target directly recurses into HookDestroyWindow
+            // forever (observed: 1202 nested forwards, then freeze).
+            log_str("AYODANCE_SHIM  destroy trampoline failed; NONE (non-wined3d destroys will swallow)\n");
         }
         patch_export(u, b"DestroyWindow\0", hook_destroy_window as *const () as usize as *const c_void);
         install_msg_hooks(u);
@@ -1113,6 +1228,447 @@ extern "system" fn hook_rtl_exit_user_process(code: UINT) {
     }
 }
 
+// ------------------------------------------------- wait + thread-exit hooks --
+// Diagnose the post-DestroyWindow park: log INFINITE waits entered
+// from the game image or dinput8 (the suspected thread join), and
+// replace FreeLibraryAndExitThread with a plain ExitThread. The
+// real unload path takes the loader lock and runs module detach
+// on the exiting thread; observed deadlock shape: dinput thread
+// inside FreeLibraryAndExitThread while the game thread waits
+// forever to join it. Skipping the unload leaks one module ref
+// per cycle (rare) but always lets the join complete.
+type PfnWaitSingle = Option<extern "system" fn(HANDLE, DWORD) -> DWORD>;
+type PfnWaitMulti =
+    Option<extern "system" fn(DWORD, *const HANDLE, BOOL, DWORD) -> DWORD>;
+type PfnWaitMultiEx =
+    Option<extern "system" fn(DWORD, *const HANDLE, BOOL, DWORD, BOOL) -> DWORD>;
+static mut G_REAL_WAIT_SINGLE: PfnWaitSingle = None;
+static mut G_REAL_WAIT_MULTI: PfnWaitMulti = None;
+static mut G_REAL_WAIT_MULTI_EX: PfnWaitMultiEx = None;
+static mut WAIT_LOG_COUNT: u32 = 0;
+
+fn wait_log_worthy(caller: u32) -> bool {
+    unsafe {
+        if in_client_image(caller) {
+            return true;
+        }
+        static mut DIN8: HMODULE = core::ptr::null_mut();
+        static mut DIN8_TRIED: bool = false;
+        if !DIN8_TRIED {
+            DIN8_TRIED = true;
+            DIN8 = GetModuleHandleA(b"dinput8.dll\0".as_ptr());
+        }
+        if DIN8.is_null() {
+            return false;
+        }
+        let mut md: HMODULE = core::ptr::null_mut();
+        GetModuleHandleExA(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            caller as *const u8,
+            &mut md,
+        ) != FALSE
+            && md == DIN8
+    }
+}
+
+fn wait_log_gate(caller: u32, timeout: DWORD) -> bool {
+    unsafe {
+        if timeout == INFINITE && wait_log_worthy(caller) && WAIT_LOG_COUNT < 200 {
+            WAIT_LOG_COUNT += 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+extern "system" fn hook_wait_for_single_object_dbg(h: HANDLE, timeout: DWORD) -> DWORD {
+    unsafe {
+        let caller = return_address();
+        let logged = wait_log_gate(caller, timeout);
+        if logged {
+            let mut line = [0u8; 192];
+            let mut p = 0usize;
+            put_str(&mut line, &mut p, "AYODANCE_SHIM  WaitForSingleObject INFINITE h=");
+            put_hex(&mut line, &mut p, h as u32);
+            put_str(&mut line, &mut p, " caller=");
+            put_hex(&mut line, &mut p, caller);
+            put_str(&mut line, &mut p, " tid=");
+            put_hex(&mut line, &mut p, GetCurrentThreadId());
+            put_str(&mut line, &mut p, " ENTER\n");
+            log_raw(&line[..p]);
+        }
+        let r = match G_REAL_WAIT_SINGLE {
+            Some(f) => f(h, timeout),
+            None => 0xFFFF_FFFF,
+        };
+        if logged {
+            let mut line = [0u8; 128];
+            let mut p = 0usize;
+            put_str(&mut line, &mut p, "AYODANCE_SHIM  WaitForSingleObject EXIT r=");
+            put_hex(&mut line, &mut p, r);
+            put_str(&mut line, &mut p, "\n");
+            log_raw(&line[..p]);
+        }
+        r
+    }
+}
+
+extern "system" fn hook_wait_for_multiple_objects_dbg(
+    count: DWORD,
+    handles: *const HANDLE,
+    alertable: BOOL,
+    timeout: DWORD,
+) -> DWORD {
+    unsafe {
+        let caller = return_address();
+        let logged = wait_log_gate(caller, timeout);
+        if logged {
+            let mut line = [0u8; 224];
+            let mut p = 0usize;
+            put_str(&mut line, &mut p, "AYODANCE_SHIM  WaitForMultipleObjects INFINITE n=");
+            put_hex(&mut line, &mut p, count);
+            put_str(&mut line, &mut p, " h0=");
+            if !handles.is_null() && IsBadReadPtr(handles as *const c_void, 4) == FALSE {
+                put_hex(&mut line, &mut p, *handles as u32);
+            }
+            put_str(&mut line, &mut p, " caller=");
+            put_hex(&mut line, &mut p, caller);
+            put_str(&mut line, &mut p, " tid=");
+            put_hex(&mut line, &mut p, GetCurrentThreadId());
+            put_str(&mut line, &mut p, " ENTER\n");
+            log_raw(&line[..p]);
+        }
+        let r = match G_REAL_WAIT_MULTI {
+            Some(f) => f(count, handles, alertable, timeout),
+            None => 0xFFFF_FFFF,
+        };
+        if logged {
+            let mut line = [0u8; 128];
+            let mut p = 0usize;
+            put_str(&mut line, &mut p, "AYODANCE_SHIM  WaitForMultipleObjects EXIT r=");
+            put_hex(&mut line, &mut p, r);
+            put_str(&mut line, &mut p, "\n");
+            log_raw(&line[..p]);
+        }
+        r
+    }
+}
+
+extern "system" fn hook_wait_for_multiple_objects_ex_dbg(
+    count: DWORD,
+    handles: *const HANDLE,
+    alertable: BOOL,
+    timeout: DWORD,
+    _alertable2: BOOL,
+) -> DWORD {
+    // Signature mirror only; body delegates to the non-Ex logger by
+    // re-entering through the saved real Ex entry when present.
+    unsafe {
+        let caller = return_address();
+        let logged = wait_log_gate(caller, timeout);
+        if logged {
+            let mut line = [0u8; 224];
+            let mut p = 0usize;
+            put_str(&mut line, &mut p, "AYODANCE_SHIM  WaitForMultipleObjectsEx INFINITE n=");
+            put_hex(&mut line, &mut p, count);
+            put_str(&mut line, &mut p, " caller=");
+            put_hex(&mut line, &mut p, caller);
+            put_str(&mut line, &mut p, " tid=");
+            put_hex(&mut line, &mut p, GetCurrentThreadId());
+            put_str(&mut line, &mut p, " ENTER\n");
+            log_raw(&line[..p]);
+        }
+        let r = match G_REAL_WAIT_MULTI_EX {
+            Some(f) => f(count, handles, alertable, timeout, _alertable2),
+            None => 0xFFFF_FFFF,
+        };
+        if logged {
+            let mut line = [0u8; 128];
+            let mut p = 0usize;
+            put_str(&mut line, &mut p, "AYODANCE_SHIM  WaitForMultipleObjectsEx EXIT r=");
+            put_hex(&mut line, &mut p, r);
+            put_str(&mut line, &mut p, "\n");
+            log_raw(&line[..p]);
+        }
+        r
+    }
+}
+
+type PfnMsgWaitEx =
+    Option<extern "system" fn(DWORD, *const HANDLE, DWORD, DWORD, DWORD) -> DWORD>;
+type PfnMsgWait =
+    Option<extern "system" fn(DWORD, *const HANDLE, BOOL, DWORD, DWORD) -> DWORD>;
+static mut G_REAL_MSGWAIT_EX: PfnMsgWaitEx = None;
+static mut G_REAL_MSGWAIT: PfnMsgWait = None;
+
+extern "system" fn hook_msg_wait_ex(
+    count: DWORD,
+    handles: *const HANDLE,
+    wake_mask: DWORD,
+    timeout: DWORD,
+    options: DWORD,
+) -> DWORD {
+    unsafe {
+        let caller = return_address();
+        let logged = msgwait_gate(caller);
+        if logged > 0 {
+            let mut extra = [0u8; 96];
+            let mut q = 0usize;
+            put_str(&mut extra, &mut q, "n=");
+            put_hex(&mut extra, &mut q, count);
+            put_str(&mut extra, &mut q, " wake=");
+            put_hex(&mut extra, &mut q, wake_mask);
+            put_str(&mut extra, &mut q, " timeout=");
+            put_hex(&mut extra, &mut q, timeout);
+            put_str(&mut extra, &mut q, " opts=");
+            put_hex(&mut extra, &mut q, options);
+            let extra_s = core::str::from_utf8(&extra[..q]).unwrap_or("");
+            log_wait_enter("MsgWaitForMultipleObjectsEx", caller, extra_s, logged);
+        }
+        let r = match G_REAL_MSGWAIT_EX {
+            Some(f) => f(count, handles, wake_mask, timeout, options),
+            None => 0xFFFF_FFFF,
+        };
+        if logged > 0 {
+            let mut line = [0u8; 128];
+            let mut p = 0usize;
+            put_str(&mut line, &mut p, "AYODANCE_SHIM  MsgWaitForMultipleObjectsEx EXIT r=");
+            put_hex(&mut line, &mut p, r);
+            put_str(&mut line, &mut p, "\n");
+            log_raw(&line[..p]);
+        }
+        r
+    }
+}
+
+extern "system" fn hook_msg_wait(
+    count: DWORD,
+    handles: *const HANDLE,
+    wait_all: BOOL,
+    wake_mask: DWORD,
+    timeout: DWORD,
+) -> DWORD {
+    unsafe {
+        let caller = return_address();
+        let logged = msgwait_gate(caller);
+        if logged > 0 {
+            let mut extra = [0u8; 96];
+            let mut q = 0usize;
+            put_str(&mut extra, &mut q, "n=");
+            put_hex(&mut extra, &mut q, count);
+            put_str(&mut extra, &mut q, " timeout=");
+            put_hex(&mut extra, &mut q, timeout);
+            let extra_s = core::str::from_utf8(&extra[..q]).unwrap_or("");
+            log_wait_enter("MsgWaitForMultipleObjects", caller, extra_s, logged);
+        }
+        let r = match G_REAL_MSGWAIT {
+            Some(f) => f(count, handles, wait_all, wake_mask, timeout),
+            None => 0xFFFF_FFFF,
+        };
+        if logged > 0 {
+            let mut line = [0u8; 128];
+            let mut p = 0usize;
+            put_str(&mut line, &mut p, "AYODANCE_SHIM  MsgWaitForMultipleObjects EXIT r=");
+            put_hex(&mut line, &mut p, r);
+            put_str(&mut line, &mut p, "\n");
+            log_raw(&line[..p]);
+        }
+        r
+    }
+}
+
+type PfnCreateThread = Option<
+    extern "system" fn(
+        *const c_void,
+        usize,
+        *const c_void,
+        *mut c_void,
+        DWORD,
+        *mut DWORD,
+    ) -> HANDLE,
+>;
+static mut G_REAL_CREATE_THREAD: PfnCreateThread = None;
+static mut CREATE_THREAD_LOG_COUNT: u32 = 0;
+
+extern "system" fn hook_create_thread_dbg(
+    attr: *const c_void,
+    stack_size: usize,
+    start: *const c_void,
+    param: *mut c_void,
+    flags: DWORD,
+    tid_out: *mut DWORD,
+) -> HANDLE {
+    unsafe {
+        let caller = return_address();
+        let r = match G_REAL_CREATE_THREAD {
+            Some(f) => f(attr, stack_size, start, param, flags, tid_out),
+            None => core::ptr::null_mut(),
+        };
+        if (in_client_image(caller) || wait_log_worthy(caller)) && CREATE_THREAD_LOG_COUNT < 200 {
+            CREATE_THREAD_LOG_COUNT += 1;
+            let mut line = [0u8; 224];
+            let mut p = 0usize;
+            put_str(&mut line, &mut p, "AYODANCE_SHIM  CreateThread start=");
+            put_hex(&mut line, &mut p, start as u32);
+            put_str(&mut line, &mut p, " caller=");
+            put_hex(&mut line, &mut p, caller);
+            put_str(&mut line, &mut p, " tid=");
+            put_hex(&mut line, &mut p, GetCurrentThreadId());
+            put_str(&mut line, &mut p, " -> h=");
+            put_hex(&mut line, &mut p, r as u32);
+            if !tid_out.is_null() && IsBadReadPtr(tid_out as *const c_void, 4) == FALSE {
+                put_str(&mut line, &mut p, " newtid=");
+                put_hex(&mut line, &mut p, *tid_out);
+            }
+            put_str(&mut line, &mut p, "\n");
+            log_raw(&line[..p]);
+            log_ptr_module("ct-start", start as u32);
+        }
+        r
+    }
+}
+
+type PfnDI8Create = Option<
+    extern "system" fn(HMODULE, DWORD, *const c_void, *mut *mut c_void, *mut c_void) -> i32,
+>;
+static mut G_REAL_DI8_CREATE: PfnDI8Create = None;
+static mut G_REAL_DICREATE_A: PfnDI8Create = None;
+static mut G_REAL_DICREATE_W: PfnDI8Create = None;
+
+extern "system" fn hook_di8_create(
+    inst: HMODULE,
+    ver: DWORD,
+    riid: *const c_void,
+    out: *mut *mut c_void,
+    unk: *mut c_void,
+) -> i32 {
+    unsafe {
+        let caller = return_address();
+        let r = match G_REAL_DI8_CREATE {
+            Some(f) => f(inst, ver, riid, out, unk),
+            None => -2147467259,
+        };
+        let mut line = [0u8; 224];
+        let mut p = 0usize;
+        put_str(&mut line, &mut p, "AYODANCE_SHIM  DirectInput8Create caller=");
+        put_hex(&mut line, &mut p, caller);
+        put_str(&mut line, &mut p, " tid=");
+        put_hex(&mut line, &mut p, GetCurrentThreadId());
+        put_str(&mut line, &mut p, " hr=");
+        put_hex(&mut line, &mut p, r as u32);
+        if !out.is_null() && IsBadReadPtr(out as *const c_void, 4) == FALSE {
+            put_str(&mut line, &mut p, " ifc=");
+            put_hex(&mut line, &mut p, *out as u32);
+        }
+        put_str(&mut line, &mut p, "\n");
+        log_raw(&line[..p]);
+        r
+    }
+}
+
+pub fn install_dinput_hooks() {
+    static mut DONE: bool = false;
+    unsafe {
+        if DONE {
+            return;
+        }
+        let d = GetModuleHandleA(b"dinput8.dll\0".as_ptr());
+        if d.is_null() {
+            return;
+        }
+        DONE = true;
+        let t = make_trampoline_var(GetProcAddress(d, b"DirectInput8Create\0".as_ptr()));
+        if !t.is_null() {
+            G_REAL_DI8_CREATE = Some(core::mem::transmute(t));
+            patch_export(d, b"DirectInput8Create\0", hook_di8_create as *const () as usize as *const c_void);
+        }
+        let t = make_trampoline_var(GetProcAddress(d, b"DirectInputCreateA\0".as_ptr()));
+        if !t.is_null() {
+            G_REAL_DICREATE_A = Some(core::mem::transmute(t));
+        }
+        let t = make_trampoline_var(GetProcAddress(d, b"DirectInputCreateW\0".as_ptr()));
+        if !t.is_null() {
+            G_REAL_DICREATE_W = Some(core::mem::transmute(t));
+        }
+    }
+}
+
+extern "system" fn hook_free_library_and_exit_thread(m: HMODULE, code: UINT) {
+    unsafe {
+        let caller = return_address();
+        let mut line = [0u8; 192];
+        let mut p = 0usize;
+        put_str(&mut line, &mut p, "AYODANCE_SHIM  FreeLibraryAndExitThread(mod=");
+        put_hex(&mut line, &mut p, m as u32);
+        put_str(&mut line, &mut p, " code=");
+        put_hex(&mut line, &mut p, code);
+        put_str(&mut line, &mut p, ") from ");
+        put_hex(&mut line, &mut p, caller);
+        put_str(&mut line, &mut p, " tid=");
+        put_hex(&mut line, &mut p, GetCurrentThreadId());
+        put_str(&mut line, &mut p, " REPLACED with ExitThread\n");
+        log_raw(&line[..p]);
+        log_ptr_module("freelibexit-mod", m as u32);
+        log_bytes("freelibexit-site", caller.wrapping_sub(0x40), 0x90);
+        flush_log();
+        crate::net::dump_net_ring("freelibexit");
+        flush_log();
+        ExitThread(code);
+        loop {
+            Sleep(1000);
+        }
+    }
+}
+
+pub fn install_wait_and_exitthread_hooks() {
+    unsafe {
+        let k = GetModuleHandleA(b"kernel32.dll\0".as_ptr());
+        if k.is_null() {
+            return;
+        }
+        let t = make_trampoline_var(GetProcAddress(k, b"WaitForSingleObject\0".as_ptr()));
+        if !t.is_null() {
+            G_REAL_WAIT_SINGLE = Some(core::mem::transmute(t));
+            patch_export(k, b"WaitForSingleObject\0", hook_wait_for_single_object_dbg as *const () as usize as *const c_void);
+        }
+        let t = make_trampoline_var(GetProcAddress(k, b"WaitForMultipleObjects\0".as_ptr()));
+        if !t.is_null() {
+            G_REAL_WAIT_MULTI = Some(core::mem::transmute(t));
+            patch_export(k, b"WaitForMultipleObjects\0", hook_wait_for_multiple_objects_dbg as *const () as usize as *const c_void);
+        }
+        let t = make_trampoline_var(GetProcAddress(k, b"WaitForMultipleObjectsEx\0".as_ptr()));
+        if !t.is_null() {
+            G_REAL_WAIT_MULTI_EX = Some(core::mem::transmute(t));
+            patch_export(k, b"WaitForMultipleObjectsEx\0", hook_wait_for_multiple_objects_ex_dbg as *const () as usize as *const c_void);
+        }
+        let t = make_trampoline_var(GetProcAddress(k, b"FreeLibraryAndExitThread\0".as_ptr()));
+        if !t.is_null() {
+            patch_export(k, b"FreeLibraryAndExitThread\0", hook_free_library_and_exit_thread as *const () as usize as *const c_void);
+        }
+        let t = make_trampoline_var(GetProcAddress(k, b"CreateThread\0".as_ptr()));
+        if !t.is_null() {
+            G_REAL_CREATE_THREAD = Some(core::mem::transmute(t));
+            patch_export(k, b"CreateThread\0", hook_create_thread_dbg as *const () as usize as *const c_void);
+        }
+        let u = GetModuleHandleA(b"user32.dll\0".as_ptr());
+        if !u.is_null() {
+            let t = make_trampoline_var(GetProcAddress(u, b"MsgWaitForMultipleObjectsEx\0".as_ptr()));
+            if !t.is_null() {
+                G_REAL_MSGWAIT_EX = Some(core::mem::transmute(t));
+                patch_export(u, b"MsgWaitForMultipleObjectsEx\0", hook_msg_wait_ex as *const () as usize as *const c_void);
+            }
+            let t = make_trampoline_var(GetProcAddress(u, b"MsgWaitForMultipleObjects\0".as_ptr()));
+            if !t.is_null() {
+                G_REAL_MSGWAIT = Some(core::mem::transmute(t));
+                patch_export(u, b"MsgWaitForMultipleObjects\0", hook_msg_wait as *const () as usize as *const c_void);
+            }
+        }
+        install_dinput_hooks();
+    }
+}
+
 fn cstr_eq_i(s: *const u8, target: &[u8]) -> bool {
     unsafe {
         for i in 0..520usize {
@@ -1472,6 +2028,7 @@ pub fn install_all(hinst: HMODULE) {
         let k = GetModuleHandleA(b"kernel32.dll\0".as_ptr());
         patch_export(k, b"ExitProcess\0", hook_exit_process as *const () as usize as *const c_void);
         install_exit_iat_hooks();
+        install_wait_and_exitthread_hooks();
         crate::d3d::install_device_decref_hook();
         crate::d3d::install_light_stubs();
         crate::d3d::install_buffer_guard();

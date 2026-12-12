@@ -52,6 +52,54 @@ pub fn make_trampoline_var(target: *const c_void) -> *mut c_void {
             return core::ptr::null_mut();
         }
         let code = target as *const u8;
+        // Wine builtin spec stubs are a single indirect/relative jmp:
+        // FF 25 <abs32> (jmp *IAT slot; the operand is absolute, so
+        // the bytes copy verbatim to any address) or E9 <rel32>
+        // (recompute the displacement for the trampoline address).
+        // The generic length decoder below cannot handle either.
+        if code.read() == 0xFF && code.add(1).read() == 0x25 {
+            let tr = VirtualAlloc(
+                core::ptr::null_mut(),
+                32,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+            ) as *mut u8;
+            if tr.is_null() {
+                return core::ptr::null_mut();
+            }
+            for i in 0..6 {
+                *tr.add(i) = *code.add(i);
+            }
+            let mut old: DWORD = 0;
+            VirtualProtect(tr as *mut c_void, 32, PAGE_EXECUTE_READ, &mut old);
+            FlushInstructionCache(GetCurrentProcess(), tr as *const c_void, 32);
+            return tr as *mut c_void;
+        }
+        if code.read() == 0xE9 {
+            let rel0 = *(code.add(1) as *const i32);
+            let dest = (target as usize)
+                .wrapping_add(5)
+                .wrapping_add(rel0 as usize);
+            let tr = VirtualAlloc(
+                core::ptr::null_mut(),
+                32,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+            ) as *mut u8;
+            if tr.is_null() {
+                return core::ptr::null_mut();
+            }
+            let rel = dest.wrapping_sub(tr as usize + 5) as u32;
+            *tr = 0xE9;
+            *tr.add(1) = rel as u8;
+            *tr.add(2) = (rel >> 8) as u8;
+            *tr.add(3) = (rel >> 16) as u8;
+            *tr.add(4) = (rel >> 24) as u8;
+            let mut old: DWORD = 0;
+            VirtualProtect(tr as *mut c_void, 32, PAGE_EXECUTE_READ, &mut old);
+            FlushInstructionCache(GetCurrentProcess(), tr as *const c_void, 32);
+            return tr as *mut c_void;
+        }
         let mut stolen = 0usize;
         while stolen < 5 {
             let n = insn_len(code.add(stolen));
