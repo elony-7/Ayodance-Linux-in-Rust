@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 //! Tracer output + small string-building helpers.
 //!
 //! Port of the C++ LogRaw/Put/PutHex/LogBytes/LogHex/LogDword/LogMem/

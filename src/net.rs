@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 //! Winsock hooks: send/recv logging (AYODANCE_NETLOG) and the optional
 //! synchronous-connect shim (AYODANCE_SYNCCONNECT, off by default).
 //! Port of the C++ net sections.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 //! Vectored exception handler + in-process repairs.
 //! Port of ShimHandler/ShimHandlerInner and every TryRepair*/helper in the
 //! C++ proxy, same order and same gates.

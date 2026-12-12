@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 //! XIGNCODE/xem layer: file & SCM tracing/faking, Nt* tracing, xem
 //! resolver/entry detours (source-patch, opt-in), and the fake-session
 //! machinery that lets login proceed under Wine. Port of the C++ sections.

@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Build the dwmapi.dll shim (Rust, i686-pc-windows-gnu, no_std).
 # Requires: rustup with nightly toolchain (see rust-toolchain.toml) and
 # the MinGW-w64 i686 linker (i686-w64-mingw32-gcc).

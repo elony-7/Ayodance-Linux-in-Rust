@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 //! D3D9 layer: Direct3DCreate9/CreateDevice capture (opt-in unwrap),
 //! D3DX texture hooks, device/stateblock lifecycle hooks + watcher poller,
 //! device-decref swallow, fixed-function light stubs, and the

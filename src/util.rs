@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 //! Export/vtable patching + variable-length trampolines.
 //! Port of MakeTrampolineVar/InsnLen/PatchExport/PatchVtableSlot.
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 #![no_std]
 // The port intentionally mirrors the C++ proxy's global-static state and
 // WinAPI naming; silence the resulting style lints (not bugs).

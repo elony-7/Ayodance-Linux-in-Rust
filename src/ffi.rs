@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 //! Minimal Win32 FFI surface (kernel32 only), mirroring the C++ proxy's
 //! import set. Types are the i686 Windows ABI types.
 

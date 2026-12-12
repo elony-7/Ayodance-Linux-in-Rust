@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 //! Message/quit/exit hooks, message-box interceptors, loader trace hooks,
 //! window watcher, and dump helpers. Port of the corresponding C++ sections.
 
