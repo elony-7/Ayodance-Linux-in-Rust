@@ -494,6 +494,9 @@ extern "system" fn hook_destroy_window(hwnd: HWND) -> BOOL {
                 emit(&l2, q);
                 return r;
             }
+            put_str(&mut line, &mut p, " SWALLOWED-NO-REAL");
+            emit(&line, p);
+            return TRUE;
         }
     }
     put_str(&mut line, &mut p, " SWALLOWED (wined3d fake window)");
@@ -711,6 +714,14 @@ pub fn install_quit_hooks() {
         let tr = make_trampoline_var(t);
         if !tr.is_null() {
             G_REAL_DESTROY = Some(core::mem::transmute(tr));
+            log_str("AYODANCE_SHIM  destroy trampoline ok\n");
+        } else if !t.is_null() {
+            // Wine builtin DestroyWindow has no hotpatch prologue
+            // to steal, so no trampoline; patch_export only
+            // redirects the export entry (code bytes untouched),
+            // so the pre-patch export address IS the real function.
+            G_REAL_DESTROY = Some(core::mem::transmute(t));
+            log_str("AYODANCE_SHIM  destroy trampoline failed; direct real addr\n");
         }
         patch_export(u, b"DestroyWindow\0", hook_destroy_window as *const () as usize as *const c_void);
         install_msg_hooks(u);
@@ -1016,6 +1027,9 @@ extern "system" fn hook_exit_process(code: UINT) {
         if t != 0 {
             log_bytes("iat-d4b1e0-target", t, 32);
         }
+        flush_log();
+        crate::net::dump_net_ring("exitprocess");
+        flush_log();
         if REAL_EXIT.is_none() {
             let f = GetProcAddress(
                 GetModuleHandleA(b"ntdll.dll\0".as_ptr()),
@@ -1037,6 +1051,297 @@ extern "system" fn hook_exit_process(code: UINT) {
 
 extern "system" {
     fn TerminateProcess(h: HANDLE, code: UINT) -> BOOL;
+}
+
+// ------------------------------------------------------------ IAT exit hooks --
+// The export-table patch above only catches GetProcAddress callers;
+// Audition (and its CRT) call ExitProcess/TerminateProcess/
+// RtlExitUserProcess through IAT slots, so patch those slots in the
+// importing modules (Audition.exe, kernel32, msvcrt when loaded).
+type PfnTerminateProcess = Option<extern "system" fn(HANDLE, UINT) -> BOOL>;
+type PfnRtlExitUserProcess = Option<extern "system" fn(UINT)>;
+static mut G_REAL_IAT_TERM: PfnTerminateProcess = None;
+static mut G_REAL_IAT_RTL_EXIT: PfnRtlExitUserProcess = None;
+
+extern "system" fn hook_terminate_process(h: HANDLE, code: UINT) -> BOOL {
+    unsafe {
+        let caller = return_address();
+        let mut line = [0u8; 160];
+        let mut p = 0usize;
+        put_str(&mut line, &mut p, "AYODANCE_SHIM  TerminateProcess(h=");
+        put_hex(&mut line, &mut p, h as u32);
+        put_str(&mut line, &mut p, " code=");
+        put_hex(&mut line, &mut p, code);
+        put_str(&mut line, &mut p, ") from ");
+        put_hex(&mut line, &mut p, caller);
+        put_str(&mut line, &mut p, " (IAT hook)\n");
+        log_raw(&line[..p]);
+        log_bytes("term-site", caller.wrapping_sub(0x40), 0x90);
+        log_audition_stack("term-stack");
+        flush_log();
+        crate::net::dump_net_ring("terminateprocess");
+        flush_log();
+        if let Some(f) = G_REAL_IAT_TERM {
+            return f(h, code);
+        }
+        TerminateProcess(h, code)
+    }
+}
+
+extern "system" fn hook_rtl_exit_user_process(code: UINT) {
+    unsafe {
+        let caller = return_address();
+        let mut line = [0u8; 128];
+        let mut p = 0usize;
+        put_str(&mut line, &mut p, "AYODANCE_SHIM  RtlExitUserProcess(");
+        put_hex(&mut line, &mut p, code);
+        put_str(&mut line, &mut p, ") from ");
+        put_hex(&mut line, &mut p, caller);
+        put_str(&mut line, &mut p, " (IAT hook)\n");
+        log_raw(&line[..p]);
+        log_bytes("rtlexit-site", caller.wrapping_sub(0x40), 0x90);
+        log_audition_stack("rtlexit-stack");
+        flush_log();
+        crate::net::dump_net_ring("rtlexituserprocess");
+        flush_log();
+        if let Some(f) = G_REAL_IAT_RTL_EXIT {
+            f(code);
+        }
+        loop {
+            Sleep(1000);
+        }
+    }
+}
+
+fn cstr_eq_i(s: *const u8, target: &[u8]) -> bool {
+    unsafe {
+        for i in 0..520usize {
+            let a = *s.add(i);
+            let b = target.get(i).copied().unwrap_or(0);
+            let al = if (b'A'..=b'Z').contains(&a) { a + 32 } else { a };
+            if al != b {
+                return false;
+            }
+            if a == 0 {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+static mut IAT_DIAG_TABLE: [(u32, u32); 8] = [(0, 0); 8];
+static mut IAT_DIAG_NEXT: usize = 0;
+fn iat_diag_allowed(base: u32) -> bool {
+    unsafe {
+        for s in IAT_DIAG_TABLE.iter_mut() {
+            if s.0 == base {
+                s.1 += 1;
+                return s.1 <= 2;
+            }
+        }
+        let i = IAT_DIAG_NEXT % 8;
+        IAT_DIAG_NEXT += 1;
+        IAT_DIAG_TABLE[i] = (base, 1);
+        true
+    }
+}
+
+fn iat_patch_module(base: u32, label: &str) -> u32 {
+    unsafe {
+        let diag = iat_diag_allowed(base);
+        if base < 0x10000 || IsBadReadPtr(base as *const c_void, 0x40) != FALSE {
+            if diag {
+                log_str("AYODANCE_SHIM  IAT scan: base unreadable\n");
+            }
+            return 0;
+        }
+        if *(base as *const u16) != 0x5A4D {
+            return 0;
+        }
+        let e_lfanew = *(base.wrapping_add(0x3C) as *const i32);
+        if e_lfanew <= 0 || e_lfanew > 0x1000 {
+            return 0;
+        }
+        let nt = base.wrapping_add(e_lfanew as u32);
+        if *(nt as *const u32) != 0x0000_4550 {
+            return 0;
+        }
+        let size_opt = *(nt.wrapping_add(20) as *const u16) as u32;
+        let opt = nt.wrapping_add(24);
+        let magic = *(opt as *const u16);
+        let dd = if magic == 0x10B {
+            opt.wrapping_add(96)
+        } else if magic == 0x20B {
+            opt.wrapping_add(112)
+        } else {
+            return 0;
+        };
+        let _ = size_opt;
+        let imp_rva = *(dd.wrapping_add(8) as *const u32);
+        if diag {
+            let mut line = [0u8; 224];
+            let mut p = 0usize;
+            put_str(&mut line, &mut p, "AYODANCE_SHIM  IAT scan ");
+            put_str(&mut line, &mut p, label);
+            put_str(&mut line, &mut p, " base=");
+            put_hex(&mut line, &mut p, base);
+            put_str(&mut line, &mut p, " magic=");
+            put_hex(&mut line, &mut p, magic as u32);
+            put_str(&mut line, &mut p, " imp_rva=");
+            put_hex(&mut line, &mut p, imp_rva);
+            put_str(&mut line, &mut p, "\n");
+            log_raw(&line[..p]);
+        }
+        if imp_rva == 0 {
+            return 0;
+        }
+        let mut patched = 0u32;
+        let mut dn = 0u32;
+        let mut desc = base.wrapping_add(imp_rva);
+        for _ in 0..256 {
+            let oft = *(desc as *const u32);
+            let ft = *(desc.wrapping_add(12) as *const u32);
+            let name_rva = *(desc.wrapping_add(16) as *const u32);
+            desc = desc.wrapping_add(20);
+            if oft == 0 && ft == 0 && name_rva == 0 {
+                break;
+            }
+            if name_rva == 0 || ft == 0 {
+                continue;
+            }
+            let dllname = base.wrapping_add(name_rva) as *const u8;
+            if IsBadReadPtr(dllname as *const c_void, 8) != FALSE {
+                continue;
+            }
+            if diag && dn < 5 {
+                dn += 1;
+                let mut line = [0u8; 128];
+                let mut p = 0usize;
+                put_str(&mut line, &mut p, "AYODANCE_SHIM  IAT desc dll=");
+                let mut k = 0usize;
+                while k < 48 {
+                    let c = *dllname.add(k);
+                    if c == 0 {
+                        break;
+                    }
+                    put_byte(&mut line, &mut p, c);
+                    k += 1;
+                }
+                put_str(&mut line, &mut p, "\n");
+                log_raw(&line[..p]);
+            }
+            let is_k32 = cstr_eq_i(dllname, b"kernel32.dll");
+            let is_ntdll = cstr_eq_i(dllname, b"ntdll.dll");
+            if !is_k32 && !is_ntdll {
+                continue;
+            }
+            let int_base = base.wrapping_add(if oft != 0 { oft } else { ft });
+            let iat_base = base.wrapping_add(ft);
+            let mut j = 0u32;
+            loop {
+                let orig = *((int_base.wrapping_add(j * 4)) as *const u32);
+                if orig == 0 {
+                    break;
+                }
+                let slot = iat_base.wrapping_add(j * 4);
+                j += 1;
+                if j > 4096 {
+                    break;
+                }
+                if orig & 0x8000_0000 != 0 {
+                    continue;
+                }
+                let fname = base.wrapping_add(orig.wrapping_add(2)) as *const u8;
+                if IsBadReadPtr(fname as *const c_void, 8) != FALSE {
+                    continue;
+                }
+                let (hook, kind): (usize, u32) =
+                    if is_k32 && cstr_eq_i(fname, b"ExitProcess") {
+                        (hook_exit_process as *const () as usize, 0)
+                    } else if is_k32 && cstr_eq_i(fname, b"TerminateProcess") {
+                        (hook_terminate_process as *const () as usize, 1)
+                    } else if is_ntdll && cstr_eq_i(fname, b"RtlExitUserProcess") {
+                        (hook_rtl_exit_user_process as *const () as usize, 2)
+                    } else {
+                        continue;
+                    };
+                let was = *(slot as *const usize);
+                if was == hook {
+                    continue;
+                }
+                let mut old: DWORD = 0;
+                if VirtualProtect(slot as *mut c_void, 4, PAGE_READWRITE, &mut old) == FALSE {
+                    continue;
+                }
+                *(slot as *mut usize) = hook;
+                VirtualProtect(slot as *mut c_void, 4, old, &mut old);
+                if kind == 1 && G_REAL_IAT_TERM.is_none() {
+                    G_REAL_IAT_TERM = Some(core::mem::transmute::<
+                        usize,
+                        extern "system" fn(HANDLE, UINT) -> BOOL,
+                    >(was));
+                }
+                if kind == 2 && G_REAL_IAT_RTL_EXIT.is_none() {
+                    G_REAL_IAT_RTL_EXIT =
+                        Some(core::mem::transmute::<usize, extern "system" fn(UINT)>(was));
+                }
+                let mut line = [0u8; 224];
+                let mut p = 0usize;
+                put_str(&mut line, &mut p, "AYODANCE_SHIM  IAT patched ");
+                put_str(&mut line, &mut p, if is_k32 { "kernel32" } else { "ntdll" });
+                put_byte(&mut line, &mut p, b'!');
+                if kind == 0 {
+                    put_str(&mut line, &mut p, "ExitProcess");
+                } else if kind == 1 {
+                    put_str(&mut line, &mut p, "TerminateProcess");
+                } else {
+                    put_str(&mut line, &mut p, "RtlExitUserProcess");
+                }
+                put_str(&mut line, &mut p, " in ");
+                put_str(&mut line, &mut p, label);
+                put_str(&mut line, &mut p, " slot=");
+                put_hex(&mut line, &mut p, slot);
+                put_str(&mut line, &mut p, " was=");
+                put_hex(&mut line, &mut p, was as u32);
+                put_str(&mut line, &mut p, "\n");
+                log_raw(&line[..p]);
+                patched += 1;
+            }
+        }
+        if diag {
+            let mut line = [0u8; 160];
+            let mut p = 0usize;
+            put_str(&mut line, &mut p, "AYODANCE_SHIM  IAT scan ");
+            put_str(&mut line, &mut p, label);
+            put_str(&mut line, &mut p, " patched=");
+            put_hex(&mut line, &mut p, patched);
+            put_str(&mut line, &mut p, "\n");
+            log_raw(&line[..p]);
+        }
+        patched
+    }
+}
+
+/// Patch exit-function IAT slots in the main exe, kernel32, and
+/// msvcrt (when loaded). Idempotent; safe to re-call from poll
+/// loops and the heartbeat path in case Themida's unpack rewrites
+/// the IAT after our first pass.
+pub fn install_exit_iat_hooks() {
+    unsafe {
+        let exe = GetModuleHandleA(core::ptr::null()) as u32;
+        if exe != 0 {
+            iat_patch_module(exe, "Audition.exe");
+        }
+        let k32 = GetModuleHandleA(b"kernel32.dll\0".as_ptr()) as u32;
+        if k32 != 0 {
+            iat_patch_module(k32, "kernel32.dll");
+        }
+        let msvcrt = GetModuleHandleA(b"msvcrt.dll\0".as_ptr()) as u32;
+        if msvcrt != 0 {
+            iat_patch_module(msvcrt, "msvcrt.dll");
+        }
+    }
 }
 
 // ------------------------------------------------------------ message box --
@@ -1166,6 +1471,7 @@ pub fn install_all(hinst: HMODULE) {
         patch_export(u, b"MessageBoxW\0", hook_message_box_w as *const () as usize as *const c_void);
         let k = GetModuleHandleA(b"kernel32.dll\0".as_ptr());
         patch_export(k, b"ExitProcess\0", hook_exit_process as *const () as usize as *const c_void);
+        install_exit_iat_hooks();
         crate::d3d::install_device_decref_hook();
         crate::d3d::install_light_stubs();
         crate::d3d::install_buffer_guard();

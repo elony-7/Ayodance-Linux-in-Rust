@@ -917,6 +917,50 @@ pub fn install_xign_file_hooks() {
 
 // ------------------------------------------------------------- fake XIGNCODE --
 static mut G_FAKE_XIGN_CALLS: u32 = 0;
+static mut G_HB_CALLS: u32 = 0;
+
+/// Fault-free readability check (VirtualQuery instead of
+/// IsBadReadPtr): probing a bad pointer such as the small-int
+/// service id arrives as `b` on heartbeat calls faults in
+/// kernel32, where our VEH would intercept the probe and corrupt
+/// registers. VirtualQuery never faults. Also rejects anything
+/// below 0x10000 outright (service ids, lengths, flags).
+fn ptr_ok(p: *const c_void, len: usize, write: bool) -> bool {
+    unsafe {
+        let addr = p as u32;
+        if addr < 0x10000 {
+            return false;
+        }
+        let mut mbi = MEMORY_BASIC_INFORMATION {
+            base_address: core::ptr::null_mut(),
+            allocation_base: core::ptr::null_mut(),
+            allocation_protect: 0,
+            region_size: 0,
+            state: 0,
+            protect: 0,
+            typ: 0,
+        };
+        if VirtualQuery(p, &mut mbi, core::mem::size_of::<MEMORY_BASIC_INFORMATION>()) == 0 {
+            return false;
+        }
+        if mbi.state != MEM_COMMIT {
+            return false;
+        }
+        if mbi.protect & (PAGE_NOACCESS | PAGE_GUARD) != 0 {
+            return false;
+        }
+        if write {
+            let base_prot = mbi.protect & 0xFF;
+            if ![0x04u32, 0x08, 0x40, 0x80].contains(&base_prot) {
+                return false;
+            }
+        }
+        let rbase = mbi.base_address as u32;
+        let rend = rbase.wrapping_add(mbi.region_size as u32);
+        let pend = addr.wrapping_add(len as u32);
+        pend > addr && pend <= rend
+    }
+}
 
 extern "system" fn stub_ret0() -> i32 {
     1
@@ -939,10 +983,49 @@ extern "system" fn fake_xign_stub(a: i32, b: *mut c_void) -> i32 {
             emit(&line, p);
         }
         let av = a as u32;
-        if (0x03C4_EC00..0x03C4_ED00).contains(&av)
-            && IsBadReadPtr(av as *const c_void, 4) == FALSE
-        {
-            *(av as *mut usize) = stub_ret0 as *const () as usize;
+        // Heartbeat-style call: first arg is the address of a slot in
+        // the fake-globals struct (login calls never look like this).
+        // Capture request state, flush immediately, and snapshot the
+        // NETLOG ring so the triggering packet survives whatever the
+        // caller does next. Keep the slot pointing at this logging
+        // stub for the first 20 such calls so the cadence stays
+        // visible; only then swap in the silent stub_ret0.
+        let is_hb = (0x03C4_EC00..0x03C4_ED00).contains(&av);
+        let mut hb_no = 0u32;
+        if is_hb {
+            G_HB_CALLS += 1;
+            hb_no = G_HB_CALLS;
+            if hb_no <= 20 {
+                let ret = return_address();
+                let mut line = [0u8; 224];
+                let mut p = 0usize;
+                put_str(&mut line, &mut p, "AYODANCE_SHIM  hb call=");
+                put_hex(&mut line, &mut p, hb_no);
+                put_str(&mut line, &mut p, " ret=");
+                put_hex(&mut line, &mut p, ret);
+                put_str(&mut line, &mut p, " a0=");
+                put_hex(&mut line, &mut p, av);
+                put_str(&mut line, &mut p, " a1=");
+                put_hex(&mut line, &mut p, b as u32);
+                put_str(&mut line, &mut p, " slot=");
+                if ptr_ok(av as *const c_void, 4, false) {
+                    put_hex(&mut line, &mut p, *(av as *const u32));
+                } else {
+                    put_str(&mut line, &mut p, "unreadable");
+                }
+                emit(&line, p);
+                log_bytes("hb-globals", av.wrapping_sub(0x40), 0xC0);
+                log_bytes("hb-caller", ret.wrapping_sub(0x60), 0xC0);
+                let framep = (&a as *const i32 as u32).wrapping_sub(0x20);
+                log_bytes("hb-stack", framep, 0x80);
+                crate::hooks::install_exit_iat_hooks();
+                flush_log();
+                crate::net::dump_net_ring("hb-stub");
+                flush_log();
+            }
+            if hb_no > 20 && ptr_ok(av as *const c_void, 4, true) {
+                *(av as *mut usize) = stub_ret0 as *const () as usize;
+            }
         }
         static mut FAKE_SESSION: [usize; 0x80] = [0; 0x80];
         static mut SESSION_READY: bool = false;
@@ -952,15 +1035,15 @@ extern "system" fn fake_xign_stub(a: i32, b: *mut c_void) -> i32 {
                 *slot = fake_xign_stub as *const () as usize;
             }
         }
-        if !b.is_null() && IsBadReadPtr(b, 4) == FALSE {
+        if !b.is_null() && ptr_ok(b, 4, false) {
             let inner = *(b as *const usize);
             let iv = inner as u32;
             if inner != 0
                 && (0x03C4_EC00..0x03C4_ED00).contains(&iv)
-                && IsBadReadPtr(inner as *const c_void, 4) == FALSE
+                && ptr_ok(inner as *const c_void, 4, true)
             {
                 *(inner as *mut usize) = stub_ret0 as *const () as usize;
-            } else {
+            } else if ptr_ok(b, 4, true) {
                 *(b as *mut usize) = FAKE_SESSION.as_ptr() as usize;
             }
         }
@@ -1164,6 +1247,7 @@ extern "system" fn fake_xign_poll(_lp: LPVOID) -> DWORD {
             patch_cc2f10_entry(exe);
             patch_cc2f10_callsite(exe);
             install_5940_stub();
+            crate::hooks::install_exit_iat_hooks();
             if i > 5 {
                 verify_xign_patches(exe);
             }

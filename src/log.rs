@@ -72,6 +72,29 @@ pub fn log_str(s: &str) {
     log_raw(s.as_bytes());
 }
 
+/// Milliseconds since the first log line (same clock as the t= log
+/// prefix). Used to timestamp rolling-buffer entries.
+pub fn log_now_ms() -> u32 {
+    unsafe {
+        if LOG_T0 == 0 {
+            LOG_T0 = GetTickCount();
+        }
+        GetTickCount().wrapping_sub(LOG_T0)
+    }
+}
+
+/// Push everything written so far to disk. WriteFile on Wine is
+/// normally unbuffered, but FlushFileBuffers makes the guarantee
+/// explicit at points where the process may die immediately after
+/// (heartbeat handling, exit hooks).
+pub fn flush_log() {
+    unsafe {
+        if !G_LOG.is_null() && G_LOG != INVALID_HANDLE_VALUE {
+            FlushFileBuffers(G_LOG);
+        }
+    }
+}
+
 /// Append `s` to `buf` at `pos` (bounds-checked, silent truncation like the
 /// C fixed buffers this replaces).
 pub fn put(buf: &mut [u8], pos: &mut usize, s: &[u8]) {

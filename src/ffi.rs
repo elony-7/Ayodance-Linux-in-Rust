@@ -30,6 +30,7 @@ pub const PAGE_READONLY: DWORD = 0x02;
 pub const PAGE_READWRITE: DWORD = 0x04;
 pub const PAGE_EXECUTE_READ: DWORD = 0x20;
 pub const PAGE_EXECUTE_READWRITE: DWORD = 0x40;
+pub const PAGE_GUARD: DWORD = 0x100;
 pub const MEM_COMMIT: DWORD = 0x1000;
 pub const MEM_RESERVE: DWORD = 0x2000;
 pub const MEM_RELEASE: DWORD = 0x8000;
@@ -145,6 +146,7 @@ extern "system" {
         overlapped: *mut c_void,
     ) -> BOOL;
     pub fn CloseHandle(h: HANDLE) -> BOOL;
+    pub fn FlushFileBuffers(h: HANDLE) -> BOOL;
     pub fn GetEnvironmentVariableA(name: LPCSTR, buf: LPSTR, size: DWORD) -> DWORD;
     pub fn SetLastError(code: DWORD);
     pub fn GetLastError() -> DWORD;

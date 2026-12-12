@@ -50,11 +50,98 @@ static mut G_REAL_WSAIOCTL: PfnWsaIoctl = None;
 static mut G_REAL_IOCTLSOCKET_HOOK: PfnIoctlSocket = None;
 static mut G_SOCKOPT_LOGGED: u32 = 0;
 
-pub fn log_net_buf_array(what: &str, s: usize, bufs: *mut WsaBufRec, count: u32, total: u32) {
+// Rolling buffer of the most recent NETLOG packet lines. Every packet
+// is mirrored here (in addition to the main log) so the packets just
+// before a heartbeat/exit are guaranteed recoverable: dump_net_ring()
+// snapshots the ring to net-ring.log on heartbeat-stub calls and on
+// exit hooks, independent of the main log's size budget.
+pub const NET_RING_SLOTS: usize = 512;
+pub const NET_RING_LINE: usize = 256;
+static mut NET_RING: [[u8; NET_RING_LINE]; NET_RING_SLOTS] = [[0; NET_RING_LINE]; NET_RING_SLOTS];
+static mut NET_RING_LEN: [u16; NET_RING_SLOTS] = [0; NET_RING_SLOTS];
+static mut NET_RING_TICK: [u32; NET_RING_SLOTS] = [0; NET_RING_SLOTS];
+static mut NET_RING_HEAD: usize = 0;
+static mut NET_RING_TOTAL: u32 = 0;
+
+pub fn net_ring_push(line: &[u8], pos: usize) {
     unsafe {
-        if G_NET_LOGGED >= 200 {
+        let slot = NET_RING_HEAD % NET_RING_SLOTS;
+        let n = pos.min(NET_RING_LINE - 1);
+        NET_RING[slot][..n].copy_from_slice(&line[..n]);
+        NET_RING[slot][n] = b'\n';
+        NET_RING_LEN[slot] = (n + 1) as u16;
+        NET_RING_TICK[slot] = log_now_ms();
+        NET_RING_HEAD += 1;
+        NET_RING_TOTAL += 1;
+    }
+}
+
+pub fn dump_net_ring(reason: &str) {
+    unsafe {
+        let total = NET_RING_TOTAL;
+        if total == 0 {
             return;
         }
+        // FILE_APPEND_DATA + OPEN_ALWAYS: each dump appends a new
+        // snapshot instead of overwriting the previous one, so
+        // earlier heartbeat snapshots survive later dumps.
+        let f = CreateFileA(
+            b"Z:\\tmp\\opencode\\ayodance-shim\\net-ring.log\0".as_ptr(),
+            0x0004,
+            0x1 | 0x2,
+            core::ptr::null(),
+            OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            core::ptr::null_mut(),
+        );
+        if f.is_null() || f == INVALID_HANDLE_VALUE {
+            return;
+        }
+        let mut written: DWORD = 0;
+        let mut hdr = [0u8; 256];
+        let mut p = 0usize;
+        put_str(&mut hdr, &mut p, "AYODANCE_NETRING dump reason=");
+        put_str(&mut hdr, &mut p, reason);
+        put_str(&mut hdr, &mut p, " total=");
+        put_hex(&mut hdr, &mut p, total);
+        put_str(&mut hdr, &mut p, " now=");
+        put_hex(&mut hdr, &mut p, log_now_ms());
+        put_byte(&mut hdr, &mut p, b'\n');
+        WriteFile(f, hdr.as_ptr() as *const c_void, p as DWORD, &mut written, core::ptr::null_mut());
+        let shown = (total as usize).min(NET_RING_SLOTS);
+        let start = NET_RING_HEAD - shown;
+        for k in 0..shown {
+            let slot = (start + k) % NET_RING_SLOTS;
+            let mut v = NET_RING_TICK[slot];
+            let mut ts = [0u8; 10];
+            ts[0] = b't';
+            ts[1] = b'=';
+            let mut d = [0u8; 7];
+            for i in 0..7 {
+                d[i] = b'0' + (v % 10) as u8;
+                v /= 10;
+            }
+            for i in 0..7 {
+                ts[2 + i] = d[6 - i];
+            }
+            ts[9] = b' ';
+            WriteFile(f, ts.as_ptr() as *const c_void, 10, &mut written, core::ptr::null_mut());
+            WriteFile(
+                f,
+                NET_RING[slot].as_ptr() as *const c_void,
+                NET_RING_LEN[slot] as DWORD,
+                &mut written,
+                core::ptr::null_mut(),
+            );
+        }
+        FlushFileBuffers(f);
+        CloseHandle(f);
+        log_str("AYODANCE_SHIM  net ring dumped to net-ring.log\n");
+    }
+}
+
+pub fn log_net_buf_array(what: &str, s: usize, bufs: *mut WsaBufRec, count: u32, total: u32) {
+    unsafe {
         G_NET_LOGGED += 1;
         let mut line = [0u8; 240];
         let mut p = 0usize;
@@ -91,6 +178,7 @@ pub fn log_net_buf_array(what: &str, s: usize, bufs: *mut WsaBufRec, count: u32,
             }
         }
         emit(&line, p);
+        net_ring_push(&line, p);
     }
 }
 
@@ -140,9 +228,6 @@ extern "system" fn hook_wsa_recv(
 
 pub fn log_net_bytes(what: &str, s: usize, buf: *const u8, len: i32) {
     unsafe {
-        if G_NET_LOGGED >= 200 {
-            return;
-        }
         G_NET_LOGGED += 1;
         let mut line = [0u8; 240];
         let mut p = 0usize;
@@ -165,6 +250,7 @@ pub fn log_net_bytes(what: &str, s: usize, buf: *const u8, len: i32) {
             }
         }
         emit(&line, p);
+        net_ring_push(&line, p);
     }
 }
 

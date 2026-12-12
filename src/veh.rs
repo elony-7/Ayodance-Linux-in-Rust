@@ -179,6 +179,83 @@ pub fn in_wined3d(eip: u32) -> bool {
     }
 }
 
+/// True when the faulting instruction lives in kernel32/ntdll.
+/// Faults there are usually deliberate SEH probes (IsBadReadPtr
+/// and friends, ours or the game's): a VEH runs before SEH, so
+/// repairing registers and continuing corrupts the probe result.
+/// Those faults must fall through to the SEH handler untouched.
+pub fn in_kernel32_or_ntdll(eip: u32) -> bool {
+    static mut K32: u32 = 0;
+    static mut NTDLL: u32 = 0;
+    unsafe {
+        if K32 == 0 {
+            K32 = GetModuleHandleA(b"kernel32.dll\0".as_ptr()) as u32;
+            NTDLL = GetModuleHandleA(b"ntdll.dll\0".as_ptr()) as u32;
+        }
+        if eip == 0 {
+            return false;
+        }
+        let mut md: HMODULE = core::ptr::null_mut();
+        if GetModuleHandleExA(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            eip as *const u8,
+            &mut md,
+        ) == FALSE
+            || md.is_null()
+        {
+            return false;
+        }
+        let b = md as u32;
+        (K32 != 0 && b == K32) || (NTDLL != 0 && b == NTDLL)
+    }
+}
+
+pub fn addr_in_module(addr: u32) -> bool {
+    unsafe {
+        if addr == 0 {
+            return false;
+        }
+        let mut md: HMODULE = core::ptr::null_mut();
+        GetModuleHandleExA(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            addr as *const u8,
+            &mut md,
+        ) != FALSE
+            && !md.is_null()
+    }
+}
+
+static mut G_SYS_AV_LOGGED: u32 = 0;
+fn sys_av_full_log() -> bool {
+    unsafe {
+        if G_SYS_AV_LOGGED < 3 {
+            G_SYS_AV_LOGGED += 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Per-faulting-EIP cap on the expensive avsite/stackcode dumps
+/// (the wined3d read faults alone produced thousands).
+static mut G_AV_EIP_TABLE: [(u32, u32); 32] = [(0, 0); 32];
+static mut G_AV_EIP_NEXT: usize = 0;
+fn av_dump_allowed(eip: u32) -> bool {
+    unsafe {
+        for slot in G_AV_EIP_TABLE.iter_mut() {
+            if slot.0 == eip {
+                slot.1 += 1;
+                return slot.1 <= 8;
+            }
+        }
+        let idx = G_AV_EIP_NEXT % 32;
+        G_AV_EIP_NEXT += 1;
+        G_AV_EIP_TABLE[idx] = (eip, 1);
+        true
+    }
+}
+
 static mut G_ZERO_PAGES: u32 = 0;
 
 pub fn commit_zero_page(addr: usize) -> bool {
@@ -485,15 +562,22 @@ pub fn log_access_violation(rec: &EXCEPTION_RECORD, ctx: &CONTEXT) {
 }
 
 pub fn make_page_writable(addr: usize) -> bool {
+    static mut FREED_LOGGED: u32 = 0;
     unsafe {
         let page = (addr & !0xFFF) as *mut c_void;
         let mut old: DWORD = 0;
         if VirtualProtect(page, 0x1000, PAGE_EXECUTE_READWRITE, &mut old) != FALSE {
-            log_str("AYODANCE_SHIM  freed rx page -> rwx\n");
+            if FREED_LOGGED < 8 {
+                log_str("AYODANCE_SHIM  freed rx page -> rwx\n");
+            }
+            FREED_LOGGED += 1;
             return true;
         }
         if VirtualProtect(page, 0x1000, PAGE_READWRITE, &mut old) != FALSE {
-            log_str("AYODANCE_SHIM  freed rx page -> rw\n");
+            if FREED_LOGGED < 8 {
+                log_str("AYODANCE_SHIM  freed rx page -> rw\n");
+            }
+            FREED_LOGGED += 1;
             return true;
         }
         false
@@ -559,6 +643,9 @@ pub fn try_repair_null_base(ctx: &mut CONTEXT, rec: &EXCEPTION_RECORD) -> bool {
     unsafe {
         let fault = rec.exception_information[1] as u32;
         if rec.exception_information[0] != 0 || fault >= 0x1000 {
+            return false;
+        }
+        if in_kernel32_or_ntdll(ctx.eip) {
             return false;
         }
         // Backend masking gate (AYODANCE_UNMASK_BACKEND=1 lets it surface).
@@ -745,12 +832,17 @@ fn shim_handler_inner(info: *mut EXCEPTION_POINTERS) -> LONG {
             if rec.number_parameters < 2 {
                 return EXCEPTION_CONTINUE_SEARCH;
             }
-            log_access_violation(rec, ctx);
-            if (0x0040_0000..0x0440_0000).contains(&ctx.eip) {
-                log_bytes("avsite", ctx.eip.wrapping_sub(0x40), 0x120);
-            } else if (0x0010_0000..0x8000_0000).contains(&ctx.eip) {
-                log_bytes("stackcode", ctx.eip.wrapping_sub(0x20), 0xA0);
-                log_hex("crashstack", ctx.esp);
+            let sys_mod = in_kernel32_or_ntdll(ctx.eip);
+            if !sys_mod || sys_av_full_log() {
+                log_access_violation(rec, ctx);
+            }
+            if !sys_mod && av_dump_allowed(ctx.eip) {
+                if (0x0040_0000..0x0440_0000).contains(&ctx.eip) {
+                    log_bytes("avsite", ctx.eip.wrapping_sub(0x40), 0x120);
+                } else if (0x0010_0000..0x8000_0000).contains(&ctx.eip) {
+                    log_bytes("stackcode", ctx.eip.wrapping_sub(0x20), 0xA0);
+                    log_hex("crashstack", ctx.esp);
+                }
             }
             if ctx.eip < 0x10000 {
                 let mut ebp = ctx.ebp;
@@ -770,6 +862,13 @@ fn shim_handler_inner(info: *mut EXCEPTION_POINTERS) -> LONG {
                     emit(&line, q);
                     ebp = *(ebp as *const u32);
                 }
+            }
+
+            // kernel32/ntdll faults: hand off to the SEH chain
+            // untouched (probe faults must be answered by the
+            // prober's own __except, not by our repairs).
+            if sys_mod {
+                return EXCEPTION_CONTINUE_SEARCH;
             }
 
             // Call through a NULL function pointer: skip callee, return 0.
@@ -793,6 +892,13 @@ fn shim_handler_inner(info: *mut EXCEPTION_POINTERS) -> LONG {
                     ctx.eax = 0;
                     return EXCEPTION_CONTINUE_EXECUTION;
                 }
+            }
+            // Faulting EIP in no module (stack/heap garbage): do
+            // not free-write the target page and continue executing
+            // data -- that path parked the main thread forever in
+            // NtWaitForMultipleObjects. Let SEH take it instead.
+            if !addr_in_module(ctx.eip) {
+                return EXCEPTION_CONTINUE_SEARCH;
             }
             if try_repair_draw_array(ctx) {
                 return EXCEPTION_CONTINUE_EXECUTION;
