@@ -1,7 +1,8 @@
 [package]
 name = "ayodance-linux-rust"
-version = "0.3.13"
+version = "0.3.14"
 edition = "2021"
+license = "LGPL-2.1-or-later"
 description = "Audition AyoDance (Indonesia) on Linux via Wine/Proton: in-process compatibility proxy DLL (Rust port of the C++ proxy, same behaviour)."
 
 [lib]
