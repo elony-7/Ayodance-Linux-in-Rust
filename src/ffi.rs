@@ -167,6 +167,9 @@ extern "system" {
     // code -> PRIV_INSTRUCTION crash inside our own VEH handler). Use the
     // inline-asm implementations below instead.
     pub fn ExitThread(code: DWORD);
+    pub fn GetForegroundWindow() -> HWND;
+    pub fn PostMessageA(hwnd: HWND, msg: UINT, wparam: usize, lparam: isize) -> BOOL;
+    pub fn SetForegroundWindow(hwnd: HWND) -> BOOL;
     pub fn GetCurrentProcessId() -> DWORD;
     pub fn GetCurrentThreadId() -> DWORD;
 }

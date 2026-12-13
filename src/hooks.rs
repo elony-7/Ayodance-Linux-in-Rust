@@ -643,6 +643,171 @@ fn log_wait_enter(what: &str, caller: u32, extra: &str, count: u32) {
     }
 }
 
+fn di_flags_for(iface: usize) -> u32 {
+    unsafe {
+        for slot in DI_FLAGS.iter() {
+            if slot.0 == iface {
+                return slot.1;
+            }
+        }
+        0
+    }
+}
+
+/// v4: full reacquire cycle run ON THE GAME MAIN THREAD (from the
+/// GetMessageW/PeekMessageW/MsgWait hooks): Unacquire ->
+/// SetCooperativeLevel(saved hwnd/flags) -> Acquire -> verify via
+/// GetDeviceState with the exact per-device cbData. Background-
+/// thread Acquire returned success in v3 yet input stayed dead;
+/// the backend apparently only (re)registers delivery when the
+/// owning thread drives it.
+fn di_mainthread_cycle(reason: &str) {
+    unsafe {
+        let gh = DI_GAME_HWND;
+        for i in 0..16 {
+            let (iface, orig_acq, _a, orig_gs, cb) = DEVICES[i];
+            if iface == 0 || orig_acq == 0 {
+                continue;
+            }
+            let vt = vtable_of(iface as *mut c_void);
+            let rec = dev_vt_lookup(vt);
+            let mut hr_u = 0i32;
+            if let Some(r) = rec {
+                if r.1 != 0 {
+                    let fu: extern "system" fn(*mut c_void) -> i32 =
+                        core::mem::transmute(r.1);
+                    hr_u = fu(iface as *mut c_void);
+                }
+            }
+            let mut hr_coop = -1i32;
+            let flags = di_flags_for(iface);
+            if flags != 0 {
+                if let Some(r) = rec {
+                    if r.3 != 0 {
+                        let fs: extern "system" fn(*mut c_void, HWND, DWORD) -> i32 =
+                            core::mem::transmute(r.3);
+                        hr_coop = fs(iface as *mut c_void, gh as *mut c_void, flags);
+                    }
+                }
+            }
+            let fa: extern "system" fn(*mut c_void) -> i32 =
+                core::mem::transmute(orig_acq);
+            let hr_a = fa(iface as *mut c_void);
+            let mut hr_state = 0i32;
+            if orig_gs != 0 {
+                let fgs: extern "system" fn(*mut c_void, u32, *mut c_void) -> i32 =
+                    core::mem::transmute(orig_gs);
+                let mut buf = [0u8; 512];
+                hr_state = fgs(
+                    iface as *mut c_void,
+                    if cb == 0 { 256 } else { cb },
+                    buf.as_mut_ptr() as *mut c_void,
+                );
+            }
+            if DEVICES[i].0 == iface {
+                DEVICES[i].2 = hr_state >= 0;
+            }
+            let mut line = [0u8; 256];
+            let mut p = 0usize;
+            put_str(&mut line, &mut p, "AYODANCE_SHIM  DI main-cycle dev=");
+            put_hex(&mut line, &mut p, iface as u32);
+            put_str(&mut line, &mut p, " reason=");
+            put_str(&mut line, &mut p, reason);
+            put_str(&mut line, &mut p, " unacq_hr=");
+            put_hex(&mut line, &mut p, hr_u as u32);
+            put_str(&mut line, &mut p, " setcoop_hr=");
+            put_hex(&mut line, &mut p, hr_coop as u32);
+            put_str(&mut line, &mut p, " acq_hr=");
+            put_hex(&mut line, &mut p, hr_a as u32);
+            put_str(&mut line, &mut p, " state_hr=");
+            put_hex(&mut line, &mut p, hr_state as u32);
+            put_str(&mut line, &mut p, "\n");
+            log_raw(&line[..p]);
+        }
+        flush_log();
+    }
+}
+
+/// Poll foreground state from the game main thread (called from
+/// GetMessageW/PeekMessageW/MsgWaitForMultipleObjectsEx hooks,
+/// throttled to 250ms). On focus regain: post synthetic
+/// WM_ACTIVATEAPP(1)/WM_ACTIVATE(WA_ACTIVE) to the coop hwnd (the
+/// game never reacquires by itself after alt-tab; its pump loop
+/// also keeps Unacquiring while its internal active flag is
+/// false) and run the main-thread reacquire cycle.
+fn di_mainthread_focus_check() {
+    unsafe {
+        static mut LAST_POLL: u32 = 0;
+        static mut WAS_FOCUSED: bool = true;
+        static mut INIT: bool = false;
+        if DI_GAME_HWND == 0 {
+            return;
+        }
+        let tid = GetCurrentThreadId();
+        let tid_ok = (DI_OWNER_TID != 0 && tid == DI_OWNER_TID)
+            || (DI_PUMP_TID != 0 && tid == DI_PUMP_TID)
+            || (DI_OWNER_TID == 0 && DI_PUMP_TID == 0);
+        if !tid_ok {
+            return;
+        }
+        // v5 latch: watcher sets DI_REACQUIRE_REQ on focus regain
+        // or verified loss; consume on this very next main-thread
+        // hook return (the 7167ms MsgWait cycle can otherwise miss
+        // short away-windows entirely - observed in v4).
+        let req = DI_REACQUIRE_REQ;
+        if req != 0 {
+            DI_REACQUIRE_REQ = 0;
+            if req == 1 {
+                let r1 = PostMessageA(DI_GAME_HWND as *mut c_void, 0x1C, 1, 0);
+                let r2 = PostMessageA(DI_GAME_HWND as *mut c_void, 0x06, 1, 0);
+                let mut line = [0u8; 224];
+                let mut p = 0usize;
+                put_str(&mut line, &mut p, "AYODANCE_SHIM  DI synthetic activation posted (latch) actapp=");
+                put_hex(&mut line, &mut p, r1 as u32);
+                put_str(&mut line, &mut p, " activate=");
+                put_hex(&mut line, &mut p, r2 as u32);
+                put_str(&mut line, &mut p, "\n");
+                log_raw(&line[..p]);
+                flush_log();
+            }
+            di_mainthread_cycle(if req == 1 { "latch-focus" } else { "latch-lost" });
+            return;
+        }
+        let now = GetTickCount();
+        if now.wrapping_sub(LAST_POLL) < 250 {
+            return;
+        }
+        LAST_POLL = now;
+        let focused = GetForegroundWindow() as u32 == DI_GAME_HWND;
+        if !INIT {
+            WAS_FOCUSED = focused;
+            INIT = true;
+            return;
+        }
+        if focused && !WAS_FOCUSED {
+            let mut line = [0u8; 160];
+            let mut p = 0usize;
+            put_str(&mut line, &mut p, "AYODANCE_SHIM  DI main focus regained gh=");
+            put_hex(&mut line, &mut p, DI_GAME_HWND);
+            put_str(&mut line, &mut p, "\n");
+            log_raw(&line[..p]);
+            let r1 = PostMessageA(DI_GAME_HWND as *mut c_void, 0x1C, 1, 0);
+            let r2 = PostMessageA(DI_GAME_HWND as *mut c_void, 0x06, 1, 0);
+            let mut line = [0u8; 224];
+            let mut p = 0usize;
+            put_str(&mut line, &mut p, "AYODANCE_SHIM  DI synthetic activation posted actapp=");
+            put_hex(&mut line, &mut p, r1 as u32);
+            put_str(&mut line, &mut p, " activate=");
+            put_hex(&mut line, &mut p, r2 as u32);
+            put_str(&mut line, &mut p, " (WM_ACTIVATEAPP=1 WM_ACTIVATE=WA_ACTIVE)\n");
+            log_raw(&line[..p]);
+            flush_log();
+            di_mainthread_cycle("focus-regain");
+        }
+        WAS_FOCUSED = focused;
+    }
+}
+
 extern "system" fn hook_get_message_a(m: *mut MSG, h: HWND, f1: UINT, f2: UINT) -> i32 {
     unsafe {
         let caller = return_address();
@@ -692,6 +857,27 @@ extern "system" fn hook_get_message_w(m: *mut MSG, h: HWND, f1: UINT, f2: UINT) 
         if r <= 0 {
             log_msg_event("GetMessageW-quit", 0x12, 0, r as u32);
         }
+        if r > 0
+            && !m.is_null()
+            && IsBadReadPtr(m as *const c_void, 8) == FALSE
+            && (*m).hwnd as u32 == DI_GAME_HWND
+            && DI_GAME_HWND != 0
+            && matches!((*m).message, 0x1C | 0x06 | 0x07)
+        {
+            let mut line = [0u8; 192];
+            let mut p = 0usize;
+            put_str(&mut line, &mut p, "AYODANCE_SHIM  DI activation msg=");
+            put_hex(&mut line, &mut p, (*m).message);
+            put_str(&mut line, &mut p, " wparam=");
+            put_hex(&mut line, &mut p, (*m).wparam as u32);
+            put_str(&mut line, &mut p, " lparam=");
+            put_hex(&mut line, &mut p, (*m).lparam as u32);
+            put_str(&mut line, &mut p, " tid=");
+            put_hex(&mut line, &mut p, GetCurrentThreadId());
+            put_str(&mut line, &mut p, "\n");
+            log_raw(&line[..p]);
+        }
+        di_mainthread_focus_check();
         r
     }
 }
@@ -726,8 +912,25 @@ extern "system" fn hook_peek_message_w(
             let msg = (*m).message;
             if msg == 0x12 || msg == 0x10 || msg == 0x2 {
                 log_msg_event("PeekMessageW", msg, (*m).hwnd as u32, (*m).wparam as u32);
+            } else if DI_GAME_HWND != 0
+                && (*m).hwnd as u32 == DI_GAME_HWND
+                && matches!(msg, 0x1C | 0x06 | 0x07)
+            {
+                let mut line = [0u8; 192];
+                let mut p = 0usize;
+                put_str(&mut line, &mut p, "AYODANCE_SHIM  DI activation(peek) msg=");
+                put_hex(&mut line, &mut p, msg);
+                put_str(&mut line, &mut p, " wparam=");
+                put_hex(&mut line, &mut p, (*m).wparam as u32);
+                put_str(&mut line, &mut p, " lparam=");
+                put_hex(&mut line, &mut p, (*m).lparam as u32);
+                put_str(&mut line, &mut p, " tid=");
+                put_hex(&mut line, &mut p, GetCurrentThreadId());
+                put_str(&mut line, &mut p, "\n");
+                log_raw(&line[..p]);
             }
         }
+        di_mainthread_focus_check();
         r
     }
 }
@@ -1413,6 +1616,15 @@ extern "system" fn hook_msg_wait_ex(
 ) -> DWORD {
     unsafe {
         let caller = return_address();
+        if DI_PUMP_TID == 0 && in_client_image(caller) {
+            DI_PUMP_TID = GetCurrentThreadId();
+            let mut line = [0u8; 160];
+            let mut p = 0usize;
+            put_str(&mut line, &mut p, "AYODANCE_SHIM  DI pump tid=");
+            put_hex(&mut line, &mut p, DI_PUMP_TID);
+            put_str(&mut line, &mut p, " learned at MsgWaitForMultipleObjectsEx\n");
+            log_raw(&line[..p]);
+        }
         let logged = msgwait_gate(caller);
         if logged > 0 {
             let mut extra = [0u8; 96];
@@ -1440,6 +1652,7 @@ extern "system" fn hook_msg_wait_ex(
             put_str(&mut line, &mut p, "\n");
             log_raw(&line[..p]);
         }
+        di_mainthread_focus_check();
         r
     }
 }
@@ -1538,6 +1751,535 @@ static mut G_REAL_DI8_CREATE: PfnDI8Create = None;
 static mut G_REAL_DICREATE_A: PfnDI8Create = None;
 static mut G_REAL_DICREATE_W: PfnDI8Create = None;
 
+// ------------------------------------------------------- DI8 reacquire --
+// Focus loss unacquires DirectInput devices (exclusive fullscreen:
+// one alt-tab away/back permanently kills polled mouse+keyboard
+// while the dinput thread stays alive in MsgWait). The game never
+// reacquires. We vtable-hook CreateDevice/Acquire/Unacquire/
+// Release/SetCooperativeLevel on captured interfaces and run a
+// watcher that retries Acquire on captured devices until it
+// succeeds again. Slots (dinput.h, A/W identical):
+//   IDirectInput8:       CreateDevice=3
+//   IDirectInputDevice8: Release=2, Acquire=7, Unacquire=8,
+//                        SetCooperativeLevel=13
+fn di_reacquire_enabled() -> bool {
+    env_default_on(b"AYODANCE_DI_REACQUIRE\0", b"AYODANCE_NO_DI_REACQUIRE\0")
+}
+
+static mut MGR_VTS: [(usize, usize); 4] = [(0, 0); 4];
+static mut DEV_VTS: [(usize, usize, usize, usize, usize, usize); 8] =
+    [(0, 0, 0, 0, 0, 0); 8];
+static mut DEV_VT_NEXT: usize = 0;
+static mut DEVICES: [(usize, usize, bool, usize, u32); 16] = [(0, 0, false, 0, 0); 16];
+static mut DI_GAME_HWND: u32 = 0;
+static mut DI_OWNER_TID: u32 = 0;
+static mut DI_FLAGS: [(usize, u32); 16] = [(0, 0); 16];
+static mut DI_PUMP_TID: u32 = 0;
+static mut DI_REACQUIRE_REQ: u32 = 0; // 0=none, 1=focus-regain, 2=verified-lost
+static mut DI_REQ_TICK: u32 = 0;
+static mut DEV_NEXT: usize = 0;
+static mut DI_WATCHER_STARTED: bool = false;
+static mut DI_LOG_COUNT: u32 = 0;
+
+fn vtable_of(iface: *mut c_void) -> usize {
+    unsafe {
+        if iface.is_null() || IsBadReadPtr(iface, 4) != FALSE {
+            0
+        } else {
+            *(iface as *const usize)
+        }
+    }
+}
+
+fn vtable_patch(vt: usize, slot: usize, hook: usize) -> usize {
+    unsafe {
+        if vt < 0x10000 {
+            return 0;
+        }
+        let entry = (vt + slot * 4) as *mut usize;
+        if IsBadReadPtr(entry as *const c_void, 4) != FALSE {
+            return 0;
+        }
+        let orig = *entry;
+        if orig == hook {
+            return orig;
+        }
+        let mut old: DWORD = 0;
+        if VirtualProtect(entry as *mut c_void, 4, PAGE_READWRITE, &mut old) == FALSE {
+            return 0;
+        }
+        *entry = hook;
+        VirtualProtect(entry as *mut c_void, 4, old, &mut old);
+        orig
+    }
+}
+
+fn put_guid(buf: &mut [u8], pos: &mut usize, guid: *const c_void) {
+    unsafe {
+        put_str(buf, pos, " guid=");
+        if guid.is_null() || IsBadReadPtr(guid, 16) != FALSE {
+            put_str(buf, pos, "bad");
+            return;
+        }
+        let b = guid as *const u8;
+        for i in 0..16 {
+            let c = *b.add(i);
+            put_byte(buf, pos, b"0123456789ABCDEF"[(c >> 4) as usize]);
+            put_byte(buf, pos, b"0123456789ABCDEF"[(c & 15) as usize]);
+        }
+    }
+}
+
+fn dev_vt_lookup(vt: usize) -> Option<(usize, usize, usize, usize, usize)> {
+    unsafe {
+        for rec in DEV_VTS.iter() {
+            if rec.0 == vt && vt != 0 {
+                return Some((rec.1, rec.2, rec.3, rec.4, rec.5));
+            }
+        }
+        None
+    }
+}
+
+fn di_log(line: &[u8], p: usize) {
+    unsafe {
+        if DI_LOG_COUNT < 400 {
+            DI_LOG_COUNT += 1;
+            emit(line, p);
+        }
+    }
+}
+
+extern "system" fn hook_di_acquire(this: *mut c_void) -> i32 {
+    unsafe {
+        let vt = vtable_of(this);
+        let orig = dev_vt_lookup(vt).map(|r| r.0).unwrap_or(0);
+        if orig == 0 {
+            return -2147467259;
+        }
+        let f: extern "system" fn(*mut c_void) -> i32 = core::mem::transmute(orig);
+        let r = f(this);
+        for dev in DEVICES.iter_mut() {
+            if dev.0 == this as usize {
+                dev.2 = r >= 0;
+            }
+        }
+        let mut line = [0u8; 192];
+        let mut p = 0usize;
+        put_str(&mut line, &mut p, "AYODANCE_SHIM  DI Acquire dev=");
+        put_hex(&mut line, &mut p, this as u32);
+        put_str(&mut line, &mut p, " hr=");
+        put_hex(&mut line, &mut p, r as u32);
+        put_str(&mut line, &mut p, " caller=");
+        put_hex(&mut line, &mut p, return_address());
+        put_str(&mut line, &mut p, "\n");
+        di_log(&line, p);
+        r
+    }
+}
+
+extern "system" fn hook_di_unacquire(this: *mut c_void) -> i32 {
+    unsafe {
+        let vt = vtable_of(this);
+        let orig = dev_vt_lookup(vt).map(|r| r.1).unwrap_or(0);
+        if orig == 0 {
+            return -2147467259;
+        }
+        let f: extern "system" fn(*mut c_void) -> i32 = core::mem::transmute(orig);
+        let r = f(this);
+        // Log only real transitions: the game calls Unacquire per
+        // frame while a device is lost (hundreds of S_FALSE calls).
+        let mut was = false;
+        for dev in DEVICES.iter_mut() {
+            if dev.0 == this as usize {
+                was = dev.2;
+                dev.2 = false;
+            }
+        }
+        if was {
+            let mut line = [0u8; 192];
+            let mut p = 0usize;
+            put_str(&mut line, &mut p, "AYODANCE_SHIM  DI Unacquire dev=");
+            put_hex(&mut line, &mut p, this as u32);
+            put_str(&mut line, &mut p, " hr=");
+            put_hex(&mut line, &mut p, r as u32);
+            put_str(&mut line, &mut p, " caller=");
+            put_hex(&mut line, &mut p, return_address());
+            put_str(&mut line, &mut p, "\n");
+            di_log(&line, p);
+        }
+        r
+    }
+}
+
+extern "system" fn hook_di_release(this: *mut c_void) -> u32 {
+    unsafe {
+        let vt = vtable_of(this);
+        let orig = dev_vt_lookup(vt).map(|r| r.2).unwrap_or(0);
+        // Clear the capture BEFORE the real Release can free the
+        // object, so the watcher never calls into freed memory.
+        for dev in DEVICES.iter_mut() {
+            if dev.0 == this as usize {
+                dev.0 = 0;
+                dev.1 = 0;
+                dev.2 = false;
+                dev.3 = 0;
+                dev.4 = 0;
+            }
+        }
+        if orig == 0 {
+            return 0;
+        }
+        let f: extern "system" fn(*mut c_void) -> u32 = core::mem::transmute(orig);
+        f(this)
+    }
+}
+
+extern "system" fn hook_di_getstate(this: *mut c_void, cb: u32, buf: *mut c_void) -> i32 {
+    unsafe {
+        let vt = vtable_of(this);
+        let orig = dev_vt_lookup(vt).map(|r| r.4).unwrap_or(0);
+        if orig == 0 {
+            return -2147467259;
+        }
+        let f: extern "system" fn(*mut c_void, u32, *mut c_void) -> i32 =
+            core::mem::transmute(orig);
+        let r = f(this, cb, buf);
+        if r < 0 {
+            let mut line = [0u8; 192];
+            let mut p = 0usize;
+            put_str(&mut line, &mut p, "AYODANCE_SHIM  DI GetDeviceState dev=");
+            put_hex(&mut line, &mut p, this as u32);
+            put_str(&mut line, &mut p, " cb=");
+            put_hex(&mut line, &mut p, cb);
+            put_str(&mut line, &mut p, " hr=");
+            put_hex(&mut line, &mut p, r as u32);
+            put_str(&mut line, &mut p, " caller=");
+            put_hex(&mut line, &mut p, return_address());
+            put_str(&mut line, &mut p, "\n");
+            di_log(&line, p);
+        }
+        r
+    }
+}
+
+extern "system" fn hook_di_setcoop(this: *mut c_void, hwnd: HWND, flags: DWORD) -> i32 {
+    unsafe {
+        if !hwnd.is_null() {
+            DI_GAME_HWND = hwnd as u32;
+        }
+        if DI_OWNER_TID == 0 {
+            DI_OWNER_TID = GetCurrentThreadId();
+            let mut line = [0u8; 160];
+            let mut p = 0usize;
+            put_str(&mut line, &mut p, "AYODANCE_SHIM  DI owner tid=");
+            put_hex(&mut line, &mut p, DI_OWNER_TID);
+            put_str(&mut line, &mut p, " captured at SetCooperativeLevel\n");
+            log_raw(&line[..p]);
+        }
+        {
+            let mut set = false;
+            for slot in DI_FLAGS.iter_mut() {
+                if slot.0 == this as usize {
+                    slot.1 = flags;
+                    set = true;
+                    break;
+                }
+            }
+            if !set {
+                for slot in DI_FLAGS.iter_mut() {
+                    if slot.0 == 0 {
+                        slot.0 = this as usize;
+                        slot.1 = flags;
+                        break;
+                    }
+                }
+            }
+        }
+        let vt = vtable_of(this);
+        let orig = dev_vt_lookup(vt).map(|r| r.3).unwrap_or(0);
+        if orig == 0 {
+            return -2147467259;
+        }
+        let f: extern "system" fn(*mut c_void, HWND, DWORD) -> i32 =
+            core::mem::transmute(orig);
+        let r = f(this, hwnd, flags);
+        let mut line = [0u8; 224];
+        let mut p = 0usize;
+        put_str(&mut line, &mut p, "AYODANCE_SHIM  DI SetCooperativeLevel dev=");
+        put_hex(&mut line, &mut p, this as u32);
+        put_str(&mut line, &mut p, " hwnd=");
+        put_hex(&mut line, &mut p, hwnd as u32);
+        put_str(&mut line, &mut p, " flags=");
+        put_hex(&mut line, &mut p, flags);
+        put_str(&mut line, &mut p, " hr=");
+        put_hex(&mut line, &mut p, r as u32);
+        put_str(&mut line, &mut p, "\n");
+        di_log(&line, p);
+        r
+    }
+}
+
+fn hook_device_vtable(dev: *mut c_void) {
+    unsafe {
+        let vt = vtable_of(dev);
+        if vt == 0 || dev_vt_lookup(vt).is_some() {
+            return;
+        }
+        let oa = vtable_patch(vt, 7, hook_di_acquire as *const () as usize);
+        let ou = vtable_patch(vt, 8, hook_di_unacquire as *const () as usize);
+        let orl = vtable_patch(vt, 2, hook_di_release as *const () as usize);
+        let osc = vtable_patch(vt, 13, hook_di_setcoop as *const () as usize);
+        let og = vtable_patch(vt, 9, hook_di_getstate as *const () as usize);
+        let i = DEV_VT_NEXT % 8;
+        DEV_VT_NEXT += 1;
+        DEV_VTS[i] = (vt, oa, ou, orl, osc, og);
+        let mut line = [0u8; 224];
+        let mut p = 0usize;
+        put_str(&mut line, &mut p, "AYODANCE_SHIM  DI device vtable hooked vt=");
+        put_hex(&mut line, &mut p, vt as u32);
+        put_str(&mut line, &mut p, " acquire=");
+        put_hex(&mut line, &mut p, oa as u32);
+        put_str(&mut line, &mut p, "\n");
+        log_raw(&line[..p]);
+    }
+}
+
+fn register_di_device(dev: *mut c_void, cb: u32) {
+    unsafe {
+        let vt = vtable_of(dev);
+        let oa = dev_vt_lookup(vt).map(|r| r.0).unwrap_or(0);
+        let og = dev_vt_lookup(vt).map(|r| r.4).unwrap_or(0);
+        for slot in DEVICES.iter_mut() {
+            if slot.0 == dev as usize {
+                slot.1 = oa;
+                slot.3 = og;
+                slot.4 = cb;
+                return;
+            }
+        }
+        for slot in DEVICES.iter_mut() {
+            if slot.0 == 0 {
+                slot.0 = dev as usize;
+                slot.1 = oa;
+                slot.2 = false;
+                slot.3 = og;
+                slot.4 = cb;
+                start_di_watcher();
+                return;
+            }
+        }
+        let i = DEV_NEXT % 16;
+        DEV_NEXT += 1;
+        DEVICES[i] = (dev as usize, oa, false, og, cb);
+        start_di_watcher();
+    }
+}
+
+fn start_di_watcher() {
+    unsafe {
+        if DI_WATCHER_STARTED || !di_reacquire_enabled() {
+            return;
+        }
+        DI_WATCHER_STARTED = true;
+        CreateThread(
+            core::ptr::null(),
+            0,
+            Some(di_watcher_thread),
+            core::ptr::null_mut(),
+            0,
+            core::ptr::null_mut(),
+        );
+        log_str("AYODANCE_SHIM  DI reacquire watcher started\n");
+    }
+}
+
+extern "system" fn di_watcher_thread(_lp: LPVOID) -> DWORD {
+    // v5: monitor + latch. Verify real state via GetDeviceState
+    // (slot 9) with the EXACT per-device cbData and watch
+    // GetForegroundWindow vs the SetCooperativeLevel hwnd, but do
+    // NOT Acquire from this thread (v2/v3 proved background-thread
+    // Acquire returns success without restoring backend delivery).
+    // Reacquire is driven on the game main thread instead (see
+    // di_mainthread_focus_check in the message hooks).
+    unsafe {
+        let mut was_focused = true;
+        let mut focus_init = false;
+        loop {
+            Sleep(500);
+            if DI_REACQUIRE_REQ != 0
+                && GetTickCount().wrapping_sub(DI_REQ_TICK) > 2000
+            {
+                let req = DI_REACQUIRE_REQ;
+                DI_REACQUIRE_REQ = 0;
+                let mut line = [0u8; 224];
+                let mut p = 0usize;
+                put_str(&mut line, &mut p, "AYODANCE_SHIM  DI latch fallback cycle req=");
+                put_hex(&mut line, &mut p, req);
+                put_str(&mut line, &mut p, " (main thread did not consume in 2s)\n");
+                log_raw(&line[..p]);
+                flush_log();
+                di_mainthread_cycle("watcher-fallback");
+            }
+            let gh = DI_GAME_HWND;
+            let focused = gh != 0 && GetForegroundWindow() as u32 == gh;
+            if !focus_init {
+                was_focused = focused;
+                focus_init = true;
+            } else if focused && !was_focused {
+                let mut line = [0u8; 128];
+                let mut p = 0usize;
+                put_str(&mut line, &mut p, "AYODANCE_SHIM  DI focus regained gh=");
+                put_hex(&mut line, &mut p, gh);
+                put_str(&mut line, &mut p, "\n");
+                log_raw(&line[..p]);
+                flush_log();
+                // v5: latch + one SetForegroundWindow attempt. The
+                // main-thread hooks consume the latch on their next
+                // return and run the cycle there; if unconsumed for
+                // >2s this watcher falls back (logged either way).
+                let sfr = SetForegroundWindow(gh as *mut c_void);
+                if DI_REACQUIRE_REQ == 0 {
+                    DI_REACQUIRE_REQ = 1;
+                    DI_REQ_TICK = GetTickCount();
+                }
+                let mut line = [0u8; 192];
+                let mut p = 0usize;
+                put_str(&mut line, &mut p, "AYODANCE_SHIM  DI watcher SetForegroundWindow r=");
+                put_hex(&mut line, &mut p, sfr as u32);
+                put_str(&mut line, &mut p, " latch=1 (focus-regain)\n");
+                log_raw(&line[..p]);
+                flush_log();
+            } else if !focused && was_focused && gh != 0 {
+                let mut line = [0u8; 128];
+                let mut p = 0usize;
+                put_str(&mut line, &mut p, "AYODANCE_SHIM  DI focus lost fg=");
+                put_hex(&mut line, &mut p, GetForegroundWindow() as u32);
+                put_str(&mut line, &mut p, "\n");
+                log_raw(&line[..p]);
+            }
+            was_focused = focused;
+            for i in 0..16 {
+                let (iface, orig_acq, _was_flag, orig_gs, cb) = DEVICES[i];
+                if iface == 0 || orig_acq == 0 {
+                    continue;
+                }
+                let fa: extern "system" fn(*mut c_void) -> i32 =
+                    core::mem::transmute(orig_acq);
+                let cbv = if cb == 0 { 256 } else { cb };
+                let check_state = |orig_gs: usize, iface: usize| -> i32 {
+                    if orig_gs == 0 {
+                        return 0;
+                    }
+                    let fgs: extern "system" fn(*mut c_void, u32, *mut c_void) -> i32 =
+                        core::mem::transmute(orig_gs);
+                    let mut buf = [0u8; 512];
+                    fgs(iface as *mut c_void, cbv, buf.as_mut_ptr() as *mut c_void)
+                };
+                let mut hr_state = check_state(orig_gs, iface);
+                if DEVICES[i].0 != iface {
+                    continue; // released+recaptured meanwhile
+                }
+                if hr_state >= 0 {
+                    if !DEVICES[i].2 {
+                        DEVICES[i].2 = true;
+                        let mut line = [0u8; 160];
+                        let mut p = 0usize;
+                        put_str(&mut line, &mut p, "AYODANCE_SHIM  DI verified-acquired dev=");
+                        put_hex(&mut line, &mut p, iface as u32);
+                        put_str(&mut line, &mut p, " hr=");
+                        put_hex(&mut line, &mut p, hr_state as u32);
+                        put_str(&mut line, &mut p, "\n");
+                        log_raw(&line[..p]);
+                    }
+                    continue;
+                }
+                // Verified lost now.
+                let was = DEVICES[i].2;
+                DEVICES[i].2 = false;
+                if was {
+                    let mut line = [0u8; 160];
+                    let mut p = 0usize;
+                    put_str(&mut line, &mut p, "AYODANCE_SHIM  DI verified-lost dev=");
+                    put_hex(&mut line, &mut p, iface as u32);
+                    put_str(&mut line, &mut p, " hr=");
+                    put_hex(&mut line, &mut p, hr_state as u32);
+                    put_str(&mut line, &mut p, "\n");
+                    log_raw(&line[..p]);
+                    if DI_REACQUIRE_REQ == 0 {
+                        DI_REACQUIRE_REQ = 2;
+                        DI_REQ_TICK = GetTickCount();
+                    }
+                }
+                // v4: monitor-only. Reacquire is driven from the
+                // game main thread (di_mainthread_focus_check in
+                // the GetMessageW/PeekMessageW/MsgWait hooks);
+                // background-thread Acquire proved ineffective.
+                let _ = orig_acq;
+            }
+        }
+    }
+}
+
+extern "system" fn hook_di8_create_device(
+    this: *mut c_void,
+    rguid: *const c_void,
+    out: *mut *mut c_void,
+    unk: *mut c_void,
+) -> i32 {
+    unsafe {
+        let vt = vtable_of(this);
+        let mut orig = 0usize;
+        for rec in MGR_VTS.iter() {
+            if rec.0 == vt && vt != 0 {
+                orig = rec.1;
+            }
+        }
+        let r = if orig != 0 {
+            let f: extern "system" fn(
+                *mut c_void,
+                *const c_void,
+                *mut *mut c_void,
+                *mut c_void,
+            ) -> i32 = core::mem::transmute(orig);
+            f(this, rguid, out, unk)
+        } else {
+            -2147467259
+        };
+        let mut line = [0u8; 256];
+        let mut p = 0usize;
+        put_str(&mut line, &mut p, "AYODANCE_SHIM  DI CreateDevice mgr=");
+        put_hex(&mut line, &mut p, this as u32);
+        put_str(&mut line, &mut p, " hr=");
+        put_hex(&mut line, &mut p, r as u32);
+        put_guid(&mut line, &mut p, rguid);
+        if r >= 0 && !out.is_null() && IsBadReadPtr(out as *const c_void, 4) == FALSE {
+            put_str(&mut line, &mut p, " dev=");
+            put_hex(&mut line, &mut p, *out as u32);
+        }
+        put_str(&mut line, &mut p, "\n");
+        log_raw(&line[..p]);
+        if r >= 0 && !out.is_null() && IsBadReadPtr(out as *const c_void, 4) == FALSE {
+            let dev = *out;
+            if !dev.is_null() {
+                // GetDeviceState buffer size is exact-match in Wine:
+                // SysMouse uses DIMOUSESTATE (16B), keyboard 256B.
+                let cb = if rguid.is_null() || IsBadReadPtr(rguid, 4) != FALSE {
+                    256
+                } else {
+                    match *(rguid as *const u32) {
+                        0x6F1D_2B60 | 0x6F1D_2B80 | 0x6F1D_2B81 => 16,
+                        _ => 256,
+                    }
+                };
+                hook_device_vtable(dev);
+                register_di_device(dev, cb);
+            }
+        }
+        r
+    }
+}
+
 extern "system" fn hook_di8_create(
     inst: HMODULE,
     ver: DWORD,
@@ -1559,12 +2301,39 @@ extern "system" fn hook_di8_create(
         put_hex(&mut line, &mut p, GetCurrentThreadId());
         put_str(&mut line, &mut p, " hr=");
         put_hex(&mut line, &mut p, r as u32);
+        put_guid(&mut line, &mut p, riid);
         if !out.is_null() && IsBadReadPtr(out as *const c_void, 4) == FALSE {
             put_str(&mut line, &mut p, " ifc=");
             put_hex(&mut line, &mut p, *out as u32);
         }
         put_str(&mut line, &mut p, "\n");
         log_raw(&line[..p]);
+        if r >= 0
+            && !out.is_null()
+            && IsBadReadPtr(out as *const c_void, 4) == FALSE
+            && di_reacquire_enabled()
+        {
+            let mgr = *out;
+            let mvt = vtable_of(mgr);
+            if mvt != 0 && !MGR_VTS.iter().any(|rec| rec.0 == mvt) {
+                let oc = vtable_patch(mvt, 3, hook_di8_create_device as *const () as usize);
+                for rec in MGR_VTS.iter_mut() {
+                    if rec.0 == 0 {
+                        rec.0 = mvt;
+                        rec.1 = oc;
+                        break;
+                    }
+                }
+                let mut l2 = [0u8; 192];
+                let mut q = 0usize;
+                put_str(&mut l2, &mut q, "AYODANCE_SHIM  DI manager vtable hooked vt=");
+                put_hex(&mut l2, &mut q, mvt as u32);
+                put_str(&mut l2, &mut q, " createorig=");
+                put_hex(&mut l2, &mut q, oc as u32);
+                put_str(&mut l2, &mut q, "\n");
+                log_raw(&l2[..q]);
+            }
+        }
         r
     }
 }
