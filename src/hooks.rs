@@ -2095,31 +2095,28 @@ fn start_di_watcher() {
 }
 
 extern "system" fn di_watcher_thread(_lp: LPVOID) -> DWORD {
-    // v5: monitor + latch. Verify real state via GetDeviceState
-    // (slot 9) with the EXACT per-device cbData and watch
-    // GetForegroundWindow vs the SetCooperativeLevel hwnd, but do
-    // NOT Acquire from this thread (v2/v3 proved background-thread
-    // Acquire returns success without restoring backend delivery).
-    // Reacquire is driven on the game main thread instead (see
-    // di_mainthread_focus_check in the message hooks).
+    // v9: monitor + latch, NEVER Acquire from this thread.
+    // Verify real state via GetDeviceState (slot 9) with the
+    // EXACT per-device cbData and watch GetForegroundWindow vs
+    // the SetCooperativeLevel hwnd. The latch is consumed only
+    // on the game main thread (di_mainthread_focus_check in the
+    // message hooks); the old >2s watcher fallback stole the
+    // latch and its foreign-thread Acquire got E_ACCESSDENIED
+    // (soaks #12/#14), so it is gone - past 8500ms we only warn.
     unsafe {
         let mut was_focused = true;
         let mut focus_init = false;
+        let mut wake_warned = false;
         loop {
             Sleep(500);
-            if DI_REACQUIRE_REQ != 0
-                && GetTickCount().wrapping_sub(DI_REQ_TICK) > 2000
-            {
-                let req = DI_REACQUIRE_REQ;
-                DI_REACQUIRE_REQ = 0;
-                let mut line = [0u8; 224];
-                let mut p = 0usize;
-                put_str(&mut line, &mut p, "AYODANCE_SHIM  DI latch fallback cycle req=");
-                put_hex(&mut line, &mut p, req);
-                put_str(&mut line, &mut p, " (main thread did not consume in 2s)\n");
-                log_raw(&line[..p]);
-                flush_log();
-                di_mainthread_cycle("watcher-fallback");
+            if DI_REACQUIRE_REQ != 0 {
+                if !wake_warned && GetTickCount().wrapping_sub(DI_REQ_TICK) > 8500 {
+                    wake_warned = true;
+                    log_str("AYODANCE_SHIM  DI latch unconsumed after 8500ms (main thread not returning?)\n");
+                    flush_log();
+                }
+            } else {
+                wake_warned = false;
             }
             let gh = DI_GAME_HWND;
             let focused = gh != 0 && GetForegroundWindow() as u32 == gh;
