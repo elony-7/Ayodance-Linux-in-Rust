@@ -1,5 +1,8 @@
 # ayodance-linux-rust
 
+**Current Stable release: v0.3.17** (see the GitHub Release of the same
+name for pre-built binaries + checksums).
+
 Play **Audition AyoDance** (Indonesia, Megaxus) on Linux through Wine/Proton,
 without modifying the game's own files.
 
