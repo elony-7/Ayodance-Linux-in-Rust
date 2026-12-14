@@ -13,7 +13,12 @@ pub fn insn_len(c: *const u8) -> usize {
         if (0x50..=0x5F).contains(&b0) {
             return 1;
         }
-        if b0 == 0x89 || b0 == 0x8B || b0 == 0x8D {
+        // ModRM forms: mov/store/load (89/8B/8D) and xor (33,
+        // soak #27: 33 F6 in 0x5A2550/0x5A24C0 prologues). mod==0
+        // rm==5 is disp32 (8B 0D/35 <imm32> in 0x543390/0x6A5EF0
+        // prologues); mod==0 rm==4 is SIB (disp32 iff SIB base==5:
+        // opcode+ModRM+SIB+disp32 = 7B total).
+        if b0 == 0x89 || b0 == 0x8B || b0 == 0x8D || b0 == 0x33 {
             let modrm = *c.add(1);
             let mode = modrm >> 6;
             let rm = modrm & 7;
@@ -23,8 +28,34 @@ pub fn insn_len(c: *const u8) -> usize {
                 return if rm == 4 { 4 } else { 3 };
             } else if mode == 2 {
                 return if rm == 4 { 7 } else { 6 };
+            } else if rm == 5 {
+                return 6;
+            } else if rm == 4 {
+                let sib = *c.add(2);
+                return if sib & 7 == 5 { 7 } else { 3 };
             }
-            return 0;
+            return 2;
+        }
+        // FF /r group (push [ebp+8], call/jmp [mem], inc/dec, ...):
+        // same ModRM addressing lengths as the mov group (soak #31:
+        // 0xCC5C3E starts 55 8B EC FF 75 08 ...).
+        if b0 == 0xFF {
+            let modrm = *c.add(1);
+            let mode = modrm >> 6;
+            let rm = modrm & 7;
+            if mode == 3 {
+                return 2;
+            } else if mode == 1 {
+                return if rm == 4 { 4 } else { 3 };
+            } else if mode == 2 {
+                return if rm == 4 { 7 } else { 6 };
+            } else if rm == 5 {
+                return 6;
+            } else if rm == 4 {
+                let sib = *c.add(2);
+                return if sib & 7 == 5 { 7 } else { 3 };
+            }
+            return 2;
         }
         if b0 == 0x83 && (*c.add(1) & 0xC0) == 0xC0 {
             return 3;
@@ -34,6 +65,22 @@ pub fn insn_len(c: *const u8) -> usize {
         }
         if b0 == 0xE8 || b0 == 0x68 {
             return 5;
+        }
+        // SEH prologue forms (soak #25): push imm8 (6A FF),
+        // mov eax,[imm32] moffs (A1/A3), segment prefix on the
+        // following instruction (64 A1 .. = mov eax,fs:[0], 6B).
+        if b0 == 0x6A {
+            return 2;
+        }
+        if b0 == 0xA1 || b0 == 0xA3 {
+            return 5;
+        }
+        if b0 == 0x64 || b0 == 0x65 {
+            let inner = insn_len(c.add(1));
+            return if inner != 0 { inner + 1 } else { 0 };
+        }
+        if b0 == 0x90 {
+            return 1;
         }
         if (0xB8..=0xBF).contains(&b0) {
             return 5;
@@ -134,6 +181,66 @@ pub fn make_trampoline_var(target: *const c_void) -> *mut c_void {
         let mut old: DWORD = 0;
         VirtualProtect(tr as *mut c_void, 32, PAGE_EXECUTE_READ, &mut old);
         FlushInstructionCache(GetCurrentProcess(), tr as *const c_void, 32);
+        tr as *mut c_void
+    }
+}
+
+/// Like make_trampoline_var but allows whole-instruction steals of
+/// up to 16 bytes (for functions with large stack frames whose
+/// prologue exceeds the 8-byte cap, e.g. sub esp,0x1C8 after a
+/// push-ebp). Rejects prefixes starting with a relative branch,
+/// call or jmp, whose replay from the trampoline address would
+/// change semantics. Callers patching the entry must NOP-fill
+/// bytes 5..stolen after the 5-byte entry jmp.
+pub fn make_trampoline_big(target: *const c_void) -> *mut c_void {
+    unsafe {
+        if target.is_null() || IsBadReadPtr(target, 24) != FALSE {
+            return core::ptr::null_mut();
+        }
+        let code = target as *const u8;
+        let b0 = code.read();
+        if b0 == 0xE8 || b0 == 0xE9 || b0 == 0xEB || b0 == 0xFF || (0x70..=0x7F).contains(&b0) {
+            return core::ptr::null_mut();
+        }
+        if b0 == 0x0F {
+            let b1 = code.add(1).read();
+            if (0x80..=0x8F).contains(&b1) {
+                return core::ptr::null_mut();
+            }
+        }
+        let mut stolen = 0usize;
+        while stolen < 5 {
+            let n = insn_len(code.add(stolen));
+            if n == 0 {
+                return core::ptr::null_mut();
+            }
+            stolen += n;
+            if stolen > 24 {
+                return core::ptr::null_mut();
+            }
+        }
+        let tr = VirtualAlloc(
+            core::ptr::null_mut(),
+            64,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_EXECUTE_READWRITE,
+        ) as *mut u8;
+        if tr.is_null() {
+            return core::ptr::null_mut();
+        }
+        for i in 0..stolen {
+            *tr.add(i) = *code.add(i);
+        }
+        let rel = (target as usize + stolen)
+            .wrapping_sub(tr as usize + stolen + 5) as u32;
+        *tr.add(stolen) = 0xE9;
+        *tr.add(stolen + 1) = rel as u8;
+        *tr.add(stolen + 2) = (rel >> 8) as u8;
+        *tr.add(stolen + 3) = (rel >> 16) as u8;
+        *tr.add(stolen + 4) = (rel >> 24) as u8;
+        let mut old: DWORD = 0;
+        VirtualProtect(tr as *mut c_void, 64, PAGE_EXECUTE_READ, &mut old);
+        FlushInstructionCache(GetCurrentProcess(), tr as *const c_void, 64);
         tr as *mut c_void
     }
 }

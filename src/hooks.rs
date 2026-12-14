@@ -460,6 +460,9 @@ pub fn install_crt_exit_hook() {
     }
 }
 
+type PfnPostQuit = Option<extern "system" fn(i32)>;
+static mut G_REAL_POST_QUIT: PfnPostQuit = None;
+
 extern "system" fn hook_post_quit_export(code: i32) {
     let caller = return_address();
     let mut line = [0u8; 160];
@@ -468,8 +471,17 @@ extern "system" fn hook_post_quit_export(code: i32) {
     put_hex(&mut line, &mut p, code as u32);
     put_str(&mut line, &mut p, ") caller=");
     put_hex(&mut line, &mut p, caller);
-    put_str(&mut line, &mut p, " SWALLOWED");
+    put_str(&mut line, &mut p, " FORWARDED");
     emit(&line, p);
+    unsafe {
+        flush_log();
+        // Forward to the real PostQuitMessage via its trampoline.
+        // (Smoke-n2000: swallowing it hung manual Alt+F4 quit with
+        // the window closed but the process spinning windowless.)
+        if let Some(f) = G_REAL_POST_QUIT {
+            f(code);
+        }
+    }
 }
 
 extern "system" fn hook_destroy_window(hwnd: HWND) -> BOOL {
@@ -488,6 +500,7 @@ extern "system" fn hook_destroy_window(hwnd: HWND) -> BOOL {
     put_str(&mut line, &mut p, " tid=");
     put_hex(&mut line, &mut p, unsafe { GetCurrentThreadId() });
     unsafe {
+        flush_log();
         if !from_wined3d {
             log_bytes("destroy-caller", caller.wrapping_sub(0x40), 0xC0);
             if let Some(f) = G_REAL_DESTROY {
@@ -1028,7 +1041,18 @@ pub fn install_quit_hooks() {
         if u.is_null() {
             return;
         }
-        patch_export(u, b"PostQuitMessage\0", hook_post_quit_export as *const () as usize as *const c_void);
+        let pq = GetProcAddress(u, b"PostQuitMessage\0".as_ptr());
+        let pq_tr = make_trampoline_var(pq);
+        if !pq_tr.is_null() {
+            G_REAL_POST_QUIT = Some(core::mem::transmute(pq_tr));
+            patch_export(u, b"PostQuitMessage\0", hook_post_quit_export as *const () as usize as *const c_void);
+            log_str("AYODANCE_SHIM  postquit trampoline ok (forwarding)\n");
+        } else {
+            // No trampoline: leave the export unpatched so quits work
+            // natively. NEVER fall back to the raw target address
+            // (patch_export would make it recurse into our hook).
+            log_str("AYODANCE_SHIM  postquit trampoline failed; export left unpatched\n");
+        }
         let t = GetProcAddress(u, b"DestroyWindow\0".as_ptr());
         let tr = make_trampoline_var(t);
         if !tr.is_null() {
@@ -1322,6 +1346,7 @@ extern "system" fn hook_exit_process(code: UINT) {
         put_hex(&mut line, &mut p, caller);
         put_str(&mut line, &mut p, " forwarding to RtlExitUserProcess\n");
         log_raw(&line[..p]);
+        flush_log();
         log_bytes("exit-site", caller.wrapping_sub(0x40), 0x90);
         log_audition_stack("exit-stack");
         log_bytes("exit-caller-a", 0x00CC_7010, 0xC0);
@@ -1887,6 +1912,17 @@ extern "system" fn hook_di_unacquire(this: *mut c_void) -> i32 {
         }
         let f: extern "system" fn(*mut c_void) -> i32 = core::mem::transmute(orig);
         let r = f(this);
+        // reset-unpin: release-path Unacquire callers (never the
+        // per-frame loss-loop callers) open the unpin window; the
+        // held ref is taken inside reset_unpin_open (d3d.rs).
+        {
+            let caller = return_address();
+            if (caller == 0x009C_5AF0 || caller == 0x009C_5B06)
+                && crate::d3d::pin_mode() == 3
+            {
+                crate::d3d::reset_unpin_open(caller);
+            }
+        }
         // Log only real transitions: the game calls Unacquire per
         // frame while a device is lost (hundreds of S_FALSE calls).
         let mut was = false;

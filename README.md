@@ -188,9 +188,9 @@ No checkout handy? Download the release tarball and run its uninstaller
 
 ```bash
 mkdir -p /tmp/ayodance-rust-uninstall
-curl -fsSL https://github.com/elony-7/Ayodance-Linux-in-Rust/releases/download/v0.3.16/ayodance-linux-rust-0.3.16.tar.gz -o /tmp/ayodance-rust.tar.gz
+curl -fsSL https://github.com/elony-7/Ayodance-Linux-in-Rust/releases/download/v0.3.17/ayodance-linux-rust-0.3.17.tar.gz -o /tmp/ayodance-rust.tar.gz
 tar -xzf /tmp/ayodance-rust.tar.gz -C /tmp/ayodance-rust-uninstall
-/tmp/ayodance-rust-uninstall/ayodance-linux-rust-0.3.16/scripts/uninstall.sh ~/.local/share/Steam/compatibilitytools.d/proton-ayodance-fix --prefix ~/Faugus/Ayodance
+/tmp/ayodance-rust-uninstall/ayodance-linux-rust-0.3.17/scripts/uninstall.sh ~/.local/share/Steam/compatibilitytools.d/proton-ayodance-fix --prefix ~/Faugus/Ayodance
 ```
 
 (Adjust the tarball version to the latest release. The uninstaller also
@@ -218,6 +218,7 @@ after it (same convention as the old `run.sh`). Key knobs:
 | `AYODANCE_NETLOG=1` | off | Log send/recv payloads (hex) — noisy, for protocol work |
 | `AYODANCE_STUBLIGHT` / `AYODANCE_NO_STUBLIGHT` | on | Stub wined3d light/stateblock functions (post-login crash workaround) |
 | `AYODANCE_PINDEVICE` / `AYODANCE_NO_PINDEVICE` | on | Keep the D3D9 device alive across the login→lobby transition (lobby-critical) |
+| `AYODANCE_PIN_MODE` | `reset-unpin` | Device pinning mode: `reset-unpin` (default; releases pass through during the teardown window opened by the DirectInput release path, with a 2000-ref cushion so the device survives teardown), `full` (pin forever), `login-only`, `off` |
 | `AYODANCE_TRACE_D3D=1` | off | Verbose D3D lifecycle logging only; the watcher/hooks run regardless |
 | `AYODANCE_DECREF_ALWAYS=1` | off | Swallow device decrefs forever instead of startup-only |
 | `AYODANCE_SYNCCONNECT=1` | off | Debug: synchronous-connect shim (breaks the working native flow — leave off) |

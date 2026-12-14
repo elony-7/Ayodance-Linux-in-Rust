@@ -440,6 +440,23 @@ type PfnDevSetStream =
 type PfnDevSetIndices = Option<extern "system" fn(*mut c_void, *mut c_void) -> i32>;
 
 static mut G_O_DEV_RELEASE: PfnDevRel = None;
+type PfnDevPresent = Option<
+    extern "system" fn(
+        *mut c_void,
+        *const c_void,
+        *const c_void,
+        *mut c_void,
+        *const c_void,
+    ) -> i32,
+>;
+static mut G_O_DEV_PRESENT: PfnDevPresent = None;
+// IDirect3DSwapChain9::Present is also slot 3 with the same
+// signature; soak #25 showed device Present may never be called
+// (TRACE installer never triggered, window never closed), so
+// the swapchain is hooked as an alternative close/install path.
+type PfnSwapPresent = PfnDevPresent;
+static mut G_O_SWAP_PRESENT: PfnSwapPresent = None;
+static mut G_PATCHED_SWAP_VTBL: *mut c_void = core::ptr::null_mut();
 static mut G_O_DEV_RESET: PfnDevReset = None;
 static mut G_O_DEV_LIGHT: PfnDevLight = None;
 static mut G_O_DEV_CSB: PfnDevCreateSb = None;
@@ -544,14 +561,179 @@ fn class_of_device(ptr: *mut c_void) -> &'static str {
     }
 }
 
+/// AYODANCE_PIN_MODE: reset-unpin (default in this build) | full |
+/// login-only | off. reset-unpin is event-driven (no timers):
+/// pinning stays active until the DirectInput release-path
+/// Unacquire pair opens the unpin window (see hooks.rs), during
+/// which hook_dev_release passes Release straight through so
+/// Audition's own Release can complete the reset; the window
+/// closes on the next CreateDevice/Present. A large floor of
+/// held shim AddRefs (N=2000, soak #24) is held for the window
+/// duration so the device refcount never reaches 0 mid-reset:
+/// soak #22 proved naive unpinning frees the device under the
+/// reset tail, and soak #23 proved a single held ref (floor 2)
+/// is exhausted same-ms by wined3d-internal destruction
+/// releases (2->1->0). At close the held refs are released via
+/// direct original Release calls, stopping as soon as a release
+/// returns <= 1 so a reused device can never be dropped 1->0.
+pub static mut UNPIN_WINDOW_ACTIVE: bool = false;
+static mut PIN_T0: u32 = 0;
+static mut HELD_DEV: usize = 0;
+static mut HELD_TAKEN: bool = false;
+static mut HELD_COUNT: u32 = 0;
+const HELD_FLOOR_N: u32 = 2000;
+
+pub fn pin_mode() -> i32 {
+    static mut MODE: i32 = -1;
+    unsafe {
+        if MODE < 0 {
+            PIN_T0 = GetTickCount();
+            let mut modebuf = [0u8; 16];
+            let n = GetEnvironmentVariableA(
+                b"AYODANCE_PIN_MODE\0".as_ptr(),
+                modebuf.as_mut_ptr(),
+                modebuf.len() as u32,
+            );
+            MODE = if n >= 3 && &modebuf[..3] == b"off" {
+                0
+            } else if n >= 10 && &modebuf[..10] == b"login-only" {
+                2
+            } else if n >= 11 && &modebuf[..11] == b"reset-unpin" {
+                3
+            } else if n >= 4 && &modebuf[..4] == b"full" {
+                1
+            } else if !env_default_on(b"AYODANCE_PINDEVICE\0", b"AYODANCE_NO_PINDEVICE\0") {
+                0
+            } else {
+                3
+            };
+            let mut line = [0u8; 160];
+            let mut p = 0usize;
+            put_str(&mut line, &mut p, "AYODANCE_SHIM  device pin mode=");
+            put_hex(&mut line, &mut p, MODE as u32);
+            put_str(&mut line, &mut p, " (0=off 1=full 2=login-only 3=reset-unpin)\n");
+            log_raw(&line[..p]);
+        }
+        MODE
+    }
+}
+
+/// Open the unpin window (called from hook_di_unacquire on
+/// release-path callers): take HELD_FLOOR_N held shim refs on
+/// the active device ([0x3C33CF0]) as a floor for the window.
+/// Soak #23 showed wined3d-internal destruction releases burn
+/// through a floor of 2 same-ms (2->1->0); 2000 legitimate
+/// decrements in-window would be needed to exhaust this floor.
+pub fn reset_unpin_open(caller: u32) {
+    unsafe {
+        if UNPIN_WINDOW_ACTIVE {
+            return;
+        }
+        // Soak #30: window OPEN is guaranteed to run on the game
+        // thread after unpacking and before the reset callees; arm the
+        // tail trace here even if every earlier trigger missed.
+        // Soak #31: 0x039584DB is unpacked runtime text that may not
+        // be mapped at startup install time; retry it here.
+        // Soak #33 revised: snapshot the epilogue strings/IATs at
+        // window open, before the reset tail consumes them.
+        UNPIN_WINDOW_ACTIVE = true;
+        let dev = *(0x03C3_3CF0 as *const usize);
+        let mut held_ref = 0u32;
+        if dev != 0 && IsBadReadPtr(dev as *const c_void, 4) == FALSE {
+            let vt = *(dev as *const *const usize);
+            if !vt.is_null()
+                && IsBadReadPtr(vt as *const c_void, 8) == FALSE
+                && *vt.add(1) != 0
+            {
+                let addref: extern "system" fn(*mut c_void) -> u32 =
+                    core::mem::transmute(*vt.add(1));
+                for _ in 0..HELD_FLOOR_N {
+                    held_ref = addref(dev as *mut c_void);
+                    HELD_COUNT += 1;
+                    if held_ref == 0 {
+                        break;
+                    }
+                }
+                HELD_DEV = dev;
+                HELD_TAKEN = HELD_COUNT != 0;
+            }
+        }
+        let mut line = [0u8; 256];
+        let mut p = 0usize;
+        put_str(&mut line, &mut p, "AYODANCE_SHIM  DI reset-unpin window OPEN caller=");
+        put_hex(&mut line, &mut p, caller);
+        put_str(&mut line, &mut p, " held_dev=");
+        put_hex(&mut line, &mut p, HELD_DEV as u32);
+        put_str(&mut line, &mut p, " held_ref_now=");
+        put_hex(&mut line, &mut p, held_ref);
+        put_str(&mut line, &mut p, " held_count=");
+        put_hex(&mut line, &mut p, HELD_COUNT);
+        put_str(&mut line, &mut p, "\n");
+        log_raw(&line[..p]);
+        flush_log();
+    }
+}
+
+/// Close the unpin window: clear the flag (re-arming pinning) and
+/// release the held shim refs (up to HELD_COUNT) via the saved
+/// original Release (direct calls, no hook recursion). Guard:
+/// stop the loop immediately when a release returns <= 1, so
+/// closing on a reused device can never drop refcount 1 -> 0
+/// (any unreleased remainder simply stays as the pin floor).
+pub fn reset_unpin_close(reason: &str) {
+    unsafe {
+        if !UNPIN_WINDOW_ACTIVE {
+            return;
+        }
+        UNPIN_WINDOW_ACTIVE = false;
+        let mut line = [0u8; 224];
+        let mut p = 0usize;
+        put_str(&mut line, &mut p, "AYODANCE_SHIM  DI reset-unpin window CLOSED via ");
+        put_str(&mut line, &mut p, reason);
+        put_str(&mut line, &mut p, "\n");
+        log_raw(&line[..p]);
+        if HELD_TAKEN && HELD_DEV != 0 {
+            let dev = HELD_DEV;
+            let count = HELD_COUNT;
+            HELD_TAKEN = false;
+            HELD_DEV = 0;
+            HELD_COUNT = 0;
+            if let Some(f) = G_O_DEV_RELEASE {
+                let mut iters = 0u32;
+                let mut r = 0u32;
+                while iters < count {
+                    r = f(dev as *mut c_void);
+                    iters += 1;
+                    if r <= 1 {
+                        break;
+                    }
+                }
+                let mut line = [0u8; 256];
+                let mut p = 0usize;
+                put_str(&mut line, &mut p, "AYODANCE_SHIM  DI reset-unpin held refs released dev=");
+                put_hex(&mut line, &mut p, dev as u32);
+                put_str(&mut line, &mut p, " iters=");
+                put_hex(&mut line, &mut p, iters);
+                put_str(&mut line, &mut p, " of=");
+                put_hex(&mut line, &mut p, count);
+                put_str(&mut line, &mut p, " final_ref=");
+                put_hex(&mut line, &mut p, r);
+                put_str(&mut line, &mut p, "\n");
+                log_raw(&line[..p]);
+            }
+        }
+        flush_log();
+    }
+}
+
 extern "system" fn hook_dev_release(self_: *mut c_void) -> u32 {
     unsafe {
-        static mut PIN: i32 = -1;
         static mut PINNED_LOGGED: u32 = 0;
-        if PIN < 0 {
-            PIN = if env_default_on(b"AYODANCE_PINDEVICE\0", b"AYODANCE_NO_PINDEVICE\0") { 1 } else { 0 };
-        }
-        if PIN != 0 && !self_.is_null() && IsBadReadPtr(self_ as *const c_void, 4) == FALSE {
+        let mode = pin_mode();
+        let pin_active = mode == 1
+            || (mode == 2 && GetTickCount().wrapping_sub(PIN_T0) < 120_000)
+            || (mode == 3 && !UNPIN_WINDOW_ACTIVE);
+        if pin_active && !self_.is_null() && IsBadReadPtr(self_ as *const c_void, 4) == FALSE {
             let vt = *(self_ as *const *const usize);
             if !vt.is_null()
                 && IsBadReadPtr(vt as *const c_void, 8) == FALSE
@@ -567,6 +749,18 @@ extern "system" fn hook_dev_release(self_: *mut c_void) -> u32 {
             }
         }
         let r = G_O_DEV_RELEASE.unwrap()(self_);
+        if mode == 3 && UNPIN_WINDOW_ACTIVE {
+            let mut line = [0u8; 224];
+            let mut p = 0usize;
+            put_str(&mut line, &mut p, "AYODANCE_SHIM  DI reset-unpin Release passthrough dev=");
+            put_hex(&mut line, &mut p, self_ as u32);
+            put_str(&mut line, &mut p, " ref=");
+            put_hex(&mut line, &mut p, r);
+            put_str(&mut line, &mut p, " caller=");
+            put_hex(&mut line, &mut p, return_address());
+            put_str(&mut line, &mut p, "\n");
+            log_raw(&line[..p]);
+        }
         if r == 0
             && IsBadReadPtr(0x03C3_3CF0 as *const c_void, 4) == FALSE
             && *(0x03C3_3CF0 as *const u32) == self_ as u32
@@ -583,6 +777,97 @@ extern "system" fn hook_dev_release(self_: *mut c_void) -> u32 {
         }
         trace_log("Device.Release", self_, r, 0, r, return_address());
         r
+    }
+}
+
+extern "system" fn hook_dev_present(
+    self_: *mut c_void,
+    src: *const c_void,
+    dst: *const c_void,
+    hwnd_override: *mut c_void,
+    restrict: *const c_void,
+) -> i32 {
+    unsafe {
+        let r = G_O_DEV_PRESENT.unwrap()(self_, src, dst, hwnd_override, restrict);
+        if UNPIN_WINDOW_ACTIVE {
+            reset_unpin_close("Present");
+        }
+        r
+    }
+}
+
+extern "system" fn hook_swap_present(
+    self_: *mut c_void,
+    src: *const c_void,
+    dst: *const c_void,
+    hwnd_override: *mut c_void,
+    restrict: *const c_void,
+) -> i32 {
+    unsafe {
+        let r = G_O_SWAP_PRESENT.unwrap()(self_, src, dst, hwnd_override, restrict);
+        if UNPIN_WINDOW_ACTIVE {
+            reset_unpin_close("SwapChainPresent");
+        }
+        r
+    }
+}
+
+/// Retrieve swapchain 0 via device vtable slot 14 (GetSwapChain)
+/// and patch its slot 3 (Present). The AddRef from GetSwapChain
+/// is balanced with a direct Release after patching.
+fn install_swapchain_hook(device: *mut c_void) {
+    unsafe {
+        if device.is_null() || IsBadReadPtr(device as *const c_void, 4) != FALSE {
+            return;
+        }
+        let vtbl = *(device as *const *const usize);
+        if vtbl.is_null() || IsBadReadPtr(vtbl as *const c_void, 15 * 4) != FALSE {
+            return;
+        }
+        let getswap = *vtbl.add(14);
+        if getswap == 0 {
+            return;
+        }
+        let f: extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
+            core::mem::transmute(getswap);
+        let mut sc: *mut c_void = core::ptr::null_mut();
+        let hr = f(device, 0, &mut sc);
+        if hr < 0 || sc.is_null() || IsBadReadPtr(sc as *const c_void, 4) != FALSE {
+            let mut line = [0u8; 192];
+            let mut p = 0usize;
+            put_str(&mut line, &mut p, "AYODANCE_SHIM  swapchain hook skip hr=");
+            put_hex(&mut line, &mut p, hr as u32);
+            put_str(&mut line, &mut p, " sc=");
+            put_hex(&mut line, &mut p, sc as u32);
+            put_str(&mut line, &mut p, "\n");
+            log_raw(&line[..p]);
+            return;
+        }
+        let svtbl = *(sc as *const *const usize);
+        if svtbl.is_null() || IsBadReadPtr(svtbl as *const c_void, 10 * 4) != FALSE {
+            return;
+        }
+        if svtbl as *mut c_void == G_PATCHED_SWAP_VTBL {
+            // Already patched: still balance the GetSwapChain ref.
+            let rel: extern "system" fn(*mut c_void) -> u32 =
+                core::mem::transmute(*svtbl.add(2));
+            rel(sc);
+            return;
+        }
+        G_O_SWAP_PRESENT = Some(core::mem::transmute(*svtbl.add(3)));
+        patch_vtable_slot(svtbl as *mut c_void, 3, hook_swap_present as *const () as usize as *const c_void);
+        G_PATCHED_SWAP_VTBL = svtbl as *mut c_void;
+        let rel: extern "system" fn(*mut c_void) -> u32 =
+            core::mem::transmute(*svtbl.add(2));
+        rel(sc);
+        let mut line = [0u8; 224];
+        let mut p = 0usize;
+        put_str(&mut line, &mut p, "AYODANCE_SHIM  swapchain Present hook installed sc=");
+        put_hex(&mut line, &mut p, sc as u32);
+        put_str(&mut line, &mut p, " hr=");
+        put_hex(&mut line, &mut p, hr as u32);
+        put_str(&mut line, &mut p, "\n");
+        log_raw(&line[..p]);
     }
 }
 
@@ -857,6 +1142,7 @@ fn install_device_hooks(device: *mut c_void) {
             return;
         }
         G_O_DEV_RELEASE = Some(core::mem::transmute(*vtbl.add(2)));
+        G_O_DEV_PRESENT = Some(core::mem::transmute(*vtbl.add(17)));
         G_O_DEV_RESET = Some(core::mem::transmute(*vtbl.add(16)));
         G_O_DEV_LIGHT = Some(core::mem::transmute(*vtbl.add(53)));
         G_O_DEV_CSB = Some(core::mem::transmute(*vtbl.add(59)));
@@ -865,6 +1151,7 @@ fn install_device_hooks(device: *mut c_void) {
         G_O_DEV_SETSTREAM = Some(core::mem::transmute(*vtbl.add(100)));
         G_O_DEV_SETINDICES = Some(core::mem::transmute(*vtbl.add(104)));
         patch_vtable_slot(vtbl as *mut c_void, 2, hook_dev_release as *const () as usize as *const c_void);
+        patch_vtable_slot(vtbl as *mut c_void, 17, hook_dev_present as *const () as usize as *const c_void);
         patch_vtable_slot(vtbl as *mut c_void, 16, hook_dev_reset as *const () as usize as *const c_void);
         patch_vtable_slot(vtbl as *mut c_void, 53, hook_dev_light_enable as *const () as usize as *const c_void);
         patch_vtable_slot(vtbl as *mut c_void, 59, hook_dev_create_sb as *const () as usize as *const c_void);
@@ -874,6 +1161,7 @@ fn install_device_hooks(device: *mut c_void) {
         patch_vtable_slot(vtbl as *mut c_void, 104, hook_dev_set_indices as *const () as usize as *const c_void);
         G_PATCHED_DEV_VTBL = vtbl as *mut c_void;
         log_str("AYODANCE_SHIM  device vtable trace hooks installed\n");
+        install_swapchain_hook(device);
     }
 }
 
@@ -882,6 +1170,9 @@ pub extern "cdecl" fn OnDeviceCreatedC(device: *mut c_void) {
     unsafe {
         if device.is_null() {
             return;
+        }
+        if UNPIN_WINDOW_ACTIVE {
+            reset_unpin_close("CreateDevice");
         }
         if !trace_enabled() {
             install_device_hooks(device);
@@ -970,6 +1261,7 @@ extern "system" fn hook_w3d_reset(dev: *mut c_void, params: *mut c_void) -> i32 
 // ------------------------------------------------------------- watcher ----
 fn patch_copy_slots(base: *mut c_void) {
     patch_vtable_slot(base, 2, hook_dev_release as *const () as usize as *const c_void);
+    patch_vtable_slot(base, 17, hook_dev_present as *const () as usize as *const c_void);
     patch_vtable_slot(base, 16, hook_dev_reset as *const () as usize as *const c_void);
     patch_vtable_slot(base, 53, hook_dev_light_enable as *const () as usize as *const c_void);
     patch_vtable_slot(base, 59, hook_dev_create_sb as *const () as usize as *const c_void);
